@@ -1,7 +1,7 @@
 import { Platform } from "obsidian";
 import { INJECTED, els, tgPad, newEl } from "./util";
-import { EASE, HOVER_ICON, RIPPLE_K, RIPPLE_HOLD, PRESS_PILL, PRESS_GROUP, GROUP_PRESS_K, MOBILE_PRESS_POP, MOBILE_PRESS_PILL, MOBILE_PRESS_BTN } from "./constants";
-import { CAN_REFRACT, HOVER_REFRACT, LENS_TOGGLE, LENS_SLIDER, PRESS_WHITE, PRESS_IMG } from "./refract";
+import { EASE, HOVER_ICON, RIPPLE_K, RIPPLE_HOLD, PRESS_POP_K, PRESS_GROW_K, PRESS_PILL, PRESS_GROUP, GROUP_PRESS_K, MOBILE_PRESS_POP, MOBILE_PRESS_PILL, MOBILE_PRESS_BTN } from "./constants";
+import { CAN_REFRACT, REFRACT_TARGETS, REFRACT_TARGETS_MOBILE, HOVER_REFRACT, LENS_TOGGLE, LENS_SLIDER, PRESS_WHITE, PRESS_IMG } from "./refract";
 import { SL_SHADOW_A, SL_SQUASH, SL_STOP_MS, SL_SQUASH_MOVING, SL_SQUASH_Y, SL_SQUASH_Y_STOP, SL_STOP_MIN, SL_STOP_IN_S, SL_SETTLE_S, lensMotion, LENS_CLEAR_K, LENS_TG_TALL, TAB_PRESS_K } from "./lens";
 import type { GlassShelfPlugin } from "./host";
 
@@ -67,12 +67,56 @@ export const pressMethods = {
       { offset: 0.55, opacity: 0.08 },
     ];
     const g = el.querySelector<HTMLElement>(":scope > .lg-hover-glass");
-    if (g) return g.animate(frames, opt);
-    return el.animate(frames, { ...opt, pseudoElement: "::before" });
+    if (g) return this.holdable(g.animate(frames, opt), [0.2, 0.55]);
+    return this.holdable(el.animate(frames, { ...opt, pseudoElement: "::before" }), [0.2, 0.55]);
+  },
+
+  // 누름 효과를 알린다. 누르는 중이면(pressHolding) 두 단계로 나눈다(pressSplit): 커지기만 돌려 가장 큰 모습(span, 진행도)에 머물고, 떼면 돌아온다.
+  // resume(메뉴 흰 빛)은 효과가 끝나거나 지워질 때 빛 요소를 지우는 구조라 나누지 않고, 가장 밝은 자리에서 멈췄다 떼면 이어 돈다(events-press 의 holdScan).
+  // 누르고 있지 않으면(짧은 클릭이 이미 끝남 등) 그대로 둔다. 커지기를 만들었으면 그것을 돌려준다
+  holdable<T extends Animation | null>(this: GlassShelfPlugin, a: T, span: [number, number], resume = false): T {
+    if (!a || !this.pressHolding) return a;
+    if (resume) {
+      this.pressHoldItems.push({ a, span, resume });
+      return a;
+    }
+    const grow = this.pressSplit(a, span);
+    return grow ? (grow as T) : a;
+  },
+
+  // 두 단계 누름 (사용자 요청: 누르면 커지고 떼기 전까지 그대로): 받은 한 애니메이션을 지우고 '커지기'(처음 ~ 가장 큰 자리 span[0])만 돌려 그 모습에 머문다.
+  // 떼면 '돌아오기'(가장 큰 자리 끝 span[1] ~ 끝)를 돌린다. 커지기는 원래보다 빠르게(PRESS_GROW_K), 커지기가 끝나기 전에 뗐으면(짧은 클릭)
+  // 커지기가 끝나자마자 곧바로 돌아온다 (사용자 요청). 커지기 애니메이션을 돌려준다. 나눌 수 없는 모양이면 null (받은 애니메이션을 그대로 둔다)
+  pressSplit(this: GlassShelfPlugin, a: Animation, span: [number, number]): Animation | null {
+    const ef = a.effect as KeyframeEffect | null;
+    const target = ef && ef.target;
+    if (!ef || !target) return null;
+    const t = ef.getTiming();
+    const dur = typeof t.duration === "number" ? t.duration : 0;
+    if (!dur) return null;
+    const strip = (f: ComputedKeyframe): Keyframe => {
+      const o: Keyframe = {};
+      for (const [k, v] of Object.entries(f)) if (!["offset", "computedOffset", "easing", "composite"].includes(k)) o[k] = v;
+      return o;
+    };
+    const kf = ef.getKeyframes();
+    const at = (x: number) => kf.find((f) => Math.abs((f.offset ?? -1) - x) < 0.001);
+    const peak = at(span[0]);
+    if (!peak) return null;
+    const pseudo = ef.pseudoElement || undefined;
+    const inFrames = kf.filter((f) => (f.offset ?? 0) <= span[0] + 0.001).map((f) => ({ ...strip(f), offset: Math.min(1, (f.offset ?? 0) / span[0]) }));
+    const tail = kf.filter((f) => (f.offset ?? 0) >= span[1] - 0.001 && (f.offset ?? 0) < 1);
+    const outFrames = [{ ...strip(peak), offset: 0 }, ...tail.slice(1).map((f) => ({ ...strip(f), offset: ((f.offset ?? 0) - span[1]) / (1 - span[1]) }))];
+    const last = kf[kf.length - 1];
+    if (last && (last.offset ?? 0) >= 0.999) outFrames.push({ ...strip(last), offset: 1 });
+    a.cancel();
+    const grow = target.animate(inFrames, { duration: dur * span[0] * PRESS_GROW_K, easing: EASE.settle, fill: "forwards", pseudoElement: pseudo });
+    this.pressHoldItems.push({ a: grow, span, resume: false, out: { target, frames: outFrames, dur: dur * (1 - span[1]), stay: 0, pseudo } });
+    return grow;
   },
 
   // 컴팩트 모드(설정)일 때 단독 버튼: 살짝 커졌다 바로 작아지기만 한다, 빛 없음 (사용자 요청. 아니면 흰색으로 크게 커진다).
-  // 누르고 있으면 가장 커진 자리(0.4)에서 멈춘다 (사용자 요청, id 의 lg-hold-0.4 로 알아본다). pseudo: 유리를 그린 의사 요소 (없으면 요소 자체)
+  // 누르고 있으면 가장 커진 자리(0.4)에서 멈춘다 (사용자 요청, holdable). pseudo: 유리를 그린 의사 요소 (없으면 요소 자체)
   clickPop(this: GlassShelfPlugin, el: HTMLElement, pseudo?: string) {
     const r = el.getBoundingClientRect();
     const k = (1 + Math.min(0.08, 4 / Math.max(r.width, r.height, 1))).toFixed(3); // 최대 8%·4px (사용자 요청: 6%·3px 에서 조금 더)
@@ -81,8 +125,7 @@ export const pressMethods = {
     const peak: Keyframe = { offset: 0.4 };
     if (pseudo) peak.transform = `scale(${k})`;
     else peak.scale = k;
-    const pop = el.animate([peak], pseudo ? { ...opt, pseudoElement: pseudo } : opt);
-    pop.id = "lg-hold-0.4";
+    const pop = this.holdable(el.animate([peak], pseudo ? { ...opt, pseudoElement: pseudo } : opt), [0.4, 0.4]);
     return [null, pop];
   },
 
@@ -102,20 +145,23 @@ export const pressMethods = {
     return from;
   },
 
-  // k: 가장 클 때 배율 (기본 1.28)
-  pressPop(this: GlassShelfPlugin, el: HTMLElement, k = 1.28) {
+  // k: 가장 클 때 배율 (기본 PRESS_POP_K)
+  pressPop(this: GlassShelfPlugin, el: HTMLElement, k = PRESS_POP_K) {
     if (this.pressClick) return this.clickPop(el, "::after");
     try {
       const from = this.pressRestart(el, "::after", [["transform", "transform"], ["backgroundColor", "background-color"]]);
       const hover = this.fadeHover(el, { duration: 500, easing: EASE.press });
       // 가운데쯤 흰 원이 되어 잠깐(약 0.06초) 머문다 (광택은 사라지고 테두리는 남는다)
-      const pop = el.animate(
-        [
-          ...(from ? [from] : []),
-          { offset: 0.34, transform: `scale(${k})`, backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG },
-          { offset: 0.46, transform: `scale(${k})`, backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG },
-        ],
-        { duration: 500, easing: EASE.press, pseudoElement: "::after" }
+      const pop = this.holdable(
+        el.animate(
+          [
+            ...(from ? [from] : []),
+            { offset: 0.34, transform: `scale(${k})`, backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG },
+            { offset: 0.46, transform: `scale(${k})`, backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG },
+          ],
+          { duration: 500, easing: EASE.press, pseudoElement: "::after" }
+        ),
+        [0.34, 0.46]
       );
       return [hover, pop];
     } catch (err) {
@@ -125,7 +171,7 @@ export const pressMethods = {
   },
 
   // pressPop 과 같은 값인데 유리가 요소 자체에 있는 버튼용. 누를 때 작아지는 transform 과 겹치지 않게 scale 속성으로 건다
-  pressPopSelf(this: GlassShelfPlugin, el: HTMLElement, k = 1.28) {
+  pressPopSelf(this: GlassShelfPlugin, el: HTMLElement, k = PRESS_POP_K) {
     if (this.pressClick) {
       this.clickPop(el);
       return;
@@ -133,7 +179,7 @@ export const pressMethods = {
     try {
       this.fadeHover(el, { duration: 500, easing: EASE.press });
       const peak = { scale: String(k), backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG };
-      el.animate([{ offset: 0.34, ...peak }, { offset: 0.46, ...peak }], { duration: 500, easing: EASE.press });
+      this.holdable(el.animate([{ offset: 0.34, ...peak }, { offset: 0.46, ...peak }], { duration: 500, easing: EASE.press }), [0.34, 0.46]);
     } catch (err) {
       console.error("[glass-shelf] pop-self", err);
     }
@@ -187,12 +233,12 @@ export const pressMethods = {
       if (el.matches(".workspace-tab-header") && el.closest(".lg-tab-list")) return;
       const r = pill.getBoundingClientRect();
       // 효과 없음 모드의 패널 탭은 다른 알약과 같은 값으로 커지고 하얘진다 (사용자 요청)
-      const tab = el.matches(".workspace-tab-header") && !this.tabPlain();
+      const tab = el.matches(".workspace-tab-header") && !this.tabPlain(el);
       // 패널 탭 줄은 커지는 정도를 TAB_PRESS_K 배로, 버튼 묶음 알약은 GROUP_PRESS_K 배로 줄인다 (사용자 요청)
       const group = pill.matches(PRESS_GROUP);
       const k = 1 + Math.min(0.2, 16 / Math.max(r.width, r.height, 1)) * (tab ? TAB_PRESS_K : group ? GROUP_PRESS_K : 1);
       const opt = { duration: 470, easing: EASE.press };
-      pill.animate([{ offset: 0.34, scale: k.toFixed(3) }, { offset: 0.46, scale: k.toFixed(3) }], opt);
+      this.holdable(pill.animate([{ offset: 0.34, scale: k.toFixed(3) }, { offset: 0.46, scale: k.toFixed(3) }], opt), [0.34, 0.46]);
       // 패널 탭은 커졌다 줄어들기만 한다 (흰 빛 없음)
       if (tab) return;
       this.fadeHover(el, opt);
@@ -212,14 +258,14 @@ export const pressMethods = {
       const r = btn.getBoundingClientRect();
       const k = (1 + Math.min(0.2, 16 / Math.max(r.width, r.height, 1))).toFixed(3);
       const peak = { scale: k, backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG };
-      btn.animate([{ offset: 0.34, ...peak }, { offset: 0.46, ...peak }], { duration: 470, easing: EASE.press });
+      this.holdable(btn.animate([{ offset: 0.34, ...peak }, { offset: 0.46, ...peak }], { duration: 470, easing: EASE.press }), [0.34, 0.46]);
     } catch (err) {
       console.error("[glass-shelf] press-pill", err);
     }
   },
 
   // 모바일: 누른 곳이 원형 버튼이면 버튼을, 알약 안 버튼이면 알약을 통째로 키우고 가장 클 때 하얗게 한다. 효과를 걸었으면 true
-  pressMobile(this: GlassShelfPlugin, t: HTMLElement) {
+  pressMobile(this: GlassShelfPlugin, t: HTMLElement, e: MouseEvent) {
     try {
       let el = t.closest<HTMLElement>(MOBILE_PRESS_POP);
       // 태블릿에서 컴팩트 모드를 켜면 컴퓨터처럼: 단독 버튼은 살짝 커졌다 작아지기만, 버튼 묶음은 효과 없음
@@ -230,22 +276,29 @@ export const pressMethods = {
         }
         if (!el && t.closest<HTMLElement>(MOBILE_PRESS_BTN)) return true;
       }
-      let k = 1.28;
+      let k = PRESS_POP_K;
       let white = true;
       let dur = 500;
       if (!el) {
         const btn = t.closest<HTMLElement>(MOBILE_PRESS_BTN);
         el = btn && btn.closest<HTMLElement>(MOBILE_PRESS_PILL);
-        // 태블릿의 데스크톱식 버튼 묶음(탭 줄 묶음·경로 알약 등)도 휴대폰과 같은 효과 (사용자 요청: 컴팩트 모드를 끄면 어느 기기든 휴대폰처럼).
-        // 편집창 탭 트랙은 렌즈가 맡는다
+        // 태블릿의 데스크톱식 버튼 묶음(탭 줄 묶음·경로 알약 등)은 데스크톱과 같다: 알약이 조금 커지고 누른 버튼에서 흰 빛이 퍼진다
+        // (사용자 지적: 알약 전체가 하얘져 누른 버튼에서 빛이 퍼지지 않았다). 편집창 탭 트랙은 렌즈가 맡는다
         if (!el && btn) {
           const pill = btn.closest<HTMLElement>(PRESS_PILL);
-          if (pill && !pill.matches(".workspace-tab-header-container-inner")) el = pill;
+          if (pill && !pill.matches(".workspace-tab-header-container-inner")) {
+            this.pressScale(btn);
+            this.pressRipple(btn, e);
+            return true;
+          }
         }
         if (!el) return false;
+        // 휴대폰 서랍 탭 줄은 커지지 않는다: 누르면 바로 렌즈가 뜬다 (사용자 요청). 렌즈가 없는 "효과 없음"은 하얘지기만
+        const still = Platform.isPhone && el.matches(".workspace-drawer-tab-options-list");
+        if (still && !this.tabPlain(el)) return true;
         const r = el.getBoundingClientRect();
-        k = 1 + Math.min(0.2, 16 / Math.max(r.width, r.height, 1));
-        white = !el.matches(".workspace-drawer-tab-options-list") || this.tabPlain();
+        k = still ? 1 : 1 + Math.min(0.2, 16 / Math.max(r.width, r.height, 1));
+        white = !el.matches(".workspace-drawer-tab-options-list") || this.tabPlain(el);
         dur = 470;
       }
       // 설정 창 뒤로 버튼은 누르는 순간 커지며 사라진다 (backGhost)
@@ -256,10 +309,13 @@ export const pressMethods = {
       const peak = { scale: k.toFixed(3) };
       if (white) Object.assign(peak, { backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG });
       const from = this.pressRestart(el, undefined, white ? [["scale", "scale"], ["backgroundColor", "background-color"]] : [["scale", "scale"]]);
-      el.animate([...(from ? [from] : []), Object.assign({ offset: 0.34 }, peak), Object.assign({ offset: 0.46 }, peak)], {
-        duration: dur,
-        easing: EASE.press,
-      });
+      this.holdable(
+        el.animate([...(from ? [from] : []), Object.assign({ offset: 0.34 }, peak), Object.assign({ offset: 0.46 }, peak)], {
+          duration: dur,
+          easing: EASE.press,
+        }),
+        [0.34, 0.46]
+      );
       return true;
     } catch (err) {
       console.error("[glass-shelf] press-mobile", err);
@@ -294,7 +350,7 @@ export const pressMethods = {
       // 메뉴가 열릴 때 살짝 더 커지는 정도(2%)만
       const k = 1.02;
       const opt = { duration: 470, easing: EASE.press };
-      el.animate([{ offset: 0.34, scale: k.toFixed(3) }, { offset: 0.46, scale: k.toFixed(3) }], opt);
+      this.holdable(el.animate([{ offset: 0.34, scale: k.toFixed(3) }, { offset: 0.46, scale: k.toFixed(3) }], opt), [0.34, 0.46]);
       // 누르자마자 뜨는 검색 제안도 같은 효과를 이어받게 기억해 둔다 (attachSearchSuggest)
       el.lgPress = { t: performance.now(), k, opt };
       this.pressRipple(el, e, r.height * 4.5, "lg-ripple-field");
@@ -343,6 +399,8 @@ export const pressMethods = {
           { offset: 1, transform: "translate(-50%, -50%) scale(1)", opacity: 0 },
         ];
     const anim = dot.animate(frames, { duration: 640, easing: EASE.burst });
+    // 메뉴 흰 빛은 꾹 누르면 가장 밝게 다 나타난 자리에서 멈추고, 떼면 남은 흐려짐을 이어 돈다 (사용자 요청)
+    if (cls && cls.split(" ").includes("lg-ripple-menu")) this.holdable(anim, [RIPPLE_HOLD, RIPPLE_HOLD], true);
     // Obsidian 이 탭 줄을 다시 정리하며(탭을 누르면 탭이 아닌 자식을 걷어 낸다) 빛을 떼어 내면 다시 붙인다.
     // 패널 탭은 누르고 있는 동안만 빛이 보였다 (사용자 지적)
     const win = doc.defaultView || window;
@@ -621,6 +679,17 @@ export const pressMethods = {
   // 굴절: 설정이 켜져 있고 이 기기가 쓸 수 있을 때
   refractOn(this: GlassShelfPlugin) {
     return !!this.settings.refraction && CAN_REFRACT;
+  },
+
+  // 새로 만든 유리 요소에 굴절을 바로 건다 (새로 맞추기 refresh 를 기다리지 않는다). 위젯 카드를 넘기는 동안은 새로 맞추기를 끝난 뒤로 미뤄,
+  // 그사이 새 보기의 버튼이 굴절 없이 나타났다가 넘기기가 끝나야 붙었다 (사용자 지적). 같은 크기 지도는 이미 있어 바로 걸린다
+  refractNow(this: GlassShelfPlugin, el: HTMLElement) {
+    if (!this.refractOn()) return;
+    for (const [sel, strength] of Platform.isMobile ? REFRACT_TARGETS.concat(REFRACT_TARGETS_MOBILE) : REFRACT_TARGETS) {
+      if (!el.matches(sel)) continue;
+      this.refractor.attach(el, strength, false);
+      return;
+    }
   },
 
   // 창 제어 알약(작게 모드): 크기가 바뀐 뒤에 굴절을 다시 구우면 커지는 동안 굴절이 없다가 다 커진 뒤에 생긴다.

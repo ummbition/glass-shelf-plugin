@@ -44,6 +44,10 @@ export const strs = (list: ArrayLike<string> | Iterable<string>): string[] => Ar
 export const menuKey = function (t: HTMLElement): HTMLElement {
   return t.closest<HTMLElement>(".tree-item-self, .nav-file-title, .nav-folder-title, .workspace-tab-header, .metadata-property, .cm-line, .clickable-icon, a, .internal-link") || t;
 };
+// 지금 화면에 배치되어 잴 수 있는가. 접힌 패널·숨은 보기 안의 요소는 폭이 0으로 재진다: 그 값으로 자리를 판단하면
+// "버튼이 없다"처럼 틀린 결론을 남긴다 (사용자 지적: 패널을 닫았다 열면 위젯 탭 이름이 버튼과 겹쳤다).
+// 잴 수 없으면 이전 상태를 그대로 두고, 다시 보일 때 크기 감시(ResizeObserver)가 다시 잰다
+export const laidOut = (el: HTMLElement | null): boolean => !!el && el.isConnected && el.offsetWidth > 0 && el.getClientRects().length > 0;
 // 요소의 아래 끝 (누름 효과로 커지는 중이어도 원래 크기 기준). 메뉴를 버튼 밑에 열 때 쓴다:
 // 화면 크기로 재면 누르는 순간의 크기라 메뉴 높이가 버튼마다 조금씩 달랐다 (사용자 지적)
 export const layoutBottom = function (el: HTMLElement): number {
@@ -72,3 +76,5 @@ export const tgPad = (cs: CSSStyleDeclaration, win: Window): number => {
 // 이 플러그인이 맞춰진 테마 이름. 이 테마가 켜져 있을 때만 동작한다 (사용자 요청)
 export const THEME_NAME = "Glass Shelf";
 
+// 가운데를 기준으로 k 배 커진 자리를 원래 크기의 자리로
+export const unscaled = (r: DOMRect, k: number) => new DOMRect(r.left + (r.width - r.width / k) / 2, r.top + (r.height - r.height / k) / 2, r.width / k, r.height / k);

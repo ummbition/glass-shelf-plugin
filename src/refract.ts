@@ -1,6 +1,12 @@
 import { Platform } from "obsidian";
 import { INJECTED, SVG_NS } from "./util";
 
+// 굴절 필터 범위를 알약보다 넓히는 폭(px). 유리 층이 테두리 칸만큼 알약 밖으로 나온 몫(--lg-ol-w 0.8px 의 두 배)을 넉넉히 덮는다
+const FILTER_PAD = 4;
+// 가로는 더 넉넉히: 필터는 크기가 바뀌고 0.15초 뒤에 다시 굽는데, 그동안 길어진 알약(경로 알약이 짧은 문서에서 긴 문서로 갈 때 등)의
+// 늘어난 쪽이 필터 밖으로 빠져 잘린 것처럼 보였다 (사용자 지적). 늘어난 쪽은 휘지 않을 뿐 다른 필터는 그대로 걸린다
+const FILTER_SLACK_W = 2000;
+
 // 굴절을 거는 유리 요소들. [선택자, 휘는 세기(px)]
 export const REFRACT_TARGETS: [string, number][] = [
   [".lg-nav-more, .lg-nav-rest > .clickable-icon, .lg-panel-toggle, .lg-tab-mode, .lg-rib-menu", 32],
@@ -23,7 +29,7 @@ export const REFRACT_TARGETS: [string, number][] = [
 export const REFRACT_TARGETS_MOBILE: [string, number][] = [
   [".mobile-navbar.mod-raised, .view-header .view-actions.mod-raised, .mobile-toolbar-options-list-container.mod-raised", 26],
   [".workspace-drawer-tab-options-list", 26],
-  [".view-header .sidebar-toggle-button.mod-raised, .workspace-drawer-header-icon.mod-raised, .modal-close-button.mod-raised, .modal-header-button.mod-raised", 32],
+  [".view-header .sidebar-toggle-button.mod-raised, .workspace-drawer-header-icon.mod-raised, .workspace-drawer-tab-menu, .modal-close-button.mod-raised, .modal-header-button.mod-raised", 32],
 ];
 
 // iOS·iPadOS 앱(WebKit)은 backdrop-filter 안의 url() 필터를 못 쓴다. 넣으면 흐림까지 통째로 무시되므로 굴절을 끈다
@@ -103,6 +109,8 @@ export const MAP_CACHE = 200;
 export const WARM_MAX = 40;
 // 탭 렌즈 굴절은 탭 렌즈 끝 조율기에서 사용자가 고른 값 (26.10.13)
 // 탭 렌즈 안에서 탭 줄 알약 밖(패널 바탕)에서 끌려온 픽셀을 어둡게 하는 정도 (0 = 그대로, 사용자 요청)
+const SHADE_SLACK = 12; // 알약의 곧은 부분인지 볼 때 렌즈 양옆에 두는 여유(px): 렌즈가 제 밖에서 끌어오는 거리
+const SHADE_PAD = 40; // 휴대폰 그늘 그림이 탭 줄 알약 밖으로 나가는 폭(px). 렌즈가 끌어오는 거리보다 넉넉하게
 export const LENS_SHADE = 0.04; // 0.2 에서 사용자 요청으로 옅게
 export const LENS_TAB: LensShape = { minify: 1.2, flat: 0.94, edge: 2, reach: 1.1, shape: 1, line: true, box: true };
 // 데스크톱(모바일 서랍이 아닌 패널) 탭 렌즈: 안쪽을 1.25 배 작게 (사용자 요청). 나머지는 LENS_TAB 과 같다
@@ -117,6 +125,7 @@ export const LENS_TAB_TEXT: LensShape = { minify: 1, flat: 0.6, edge: 0.2, reach
 export const PRESS_WHITE = "var(--lg-press)";
 // 누를 때 하얘지는 동안의 배경 그림: 광택·틴트 층(두 번째 층)만 빼고 테두리 칸의 외곽선·양옆 선(--lg-cres-img)은 그대로 둔다
 // (사용자 요청: 하얘질 때 외곽선까지 하얘질 필요 없다. 예전엔 none 이라 테두리 칸까지 흰 채움에 덮였다)
+const FILTER_CACHE = Platform.isMobile ? 80 : 160; // 문서마다 남겨 두는 필터 수. PC 는 폭이 다른 패널 둘의 탭 렌즈 크기만으로 80개를 넘긴다
 export const PRESS_IMG = "var(--lg-cres-img), none";
 
 // =========================================================
@@ -129,6 +138,7 @@ export class Refractor {
   declare enabled: boolean;
   // 변위 지도 캐시 (지도 키 → 그림 주소, 렌즈 지도는 세기도)
   declare maps: Map<string, { url: string; scale?: number }>;
+  declare shadeImg: Map<string, string> | null; // 휴대폰 렌즈 그늘 그림 (shadePic). 좌우 서랍의 알약 크기가 달라 몇 장을 남긴다
   declare resizeObs: ResizeObserver;
   declare stores: Map<Document, FilterStore>;
   declare rxr: number | undefined;
@@ -140,6 +150,9 @@ export class Refractor {
   declare warm: string[];
   declare warmIO: { load(): unknown; save(v: string[]): void } | null;
   declare warmTimer: number;
+  // 쉬는 틈에 지도를 구워 걸 요소들 (update)
+  declare bakeQueue: Set<HTMLElement>;
+  declare bakeIdle: number;
 
   constructor() {
     this.enabled = false;
@@ -148,6 +161,8 @@ export class Refractor {
     this.warm = [];
     this.warmIO = null;
     this.warmTimer = 0;
+    this.bakeQueue = new Set();
+    this.bakeIdle = 0;
     // 창(document)마다 SVG 필터 모음이 따로 있어야 url(#id)가 그 창에서 보인다
     this.stores = new Map();
     this.maps = new Map();
@@ -296,7 +311,9 @@ export class Refractor {
     this.update(el);
   }
 
-  update(el: HTMLElement) {
+  // now 가 아니면 아직 없는 지도는 그 자리에서 굽지 않고 쉬는 틈에 굽는다(그동안은 굴절 없이 또는 예전 크기 지도로 둔다).
+  // 시작할 때 화면을 처음 맞추며 모든 유리 버튼의 지도를 한꺼번에 굽느라 첫 화면이 늦었다 (사용자 지적, 측정: 한 번에 약 290ms 중 대부분)
+  update(el: HTMLElement, now = false) {
     // 멈춘 동안은 다시 재지 않고 표시만 해 둔다 (풀 때 다시 잰다)
     if (this.paused) {
       el.lgRfStale = true;
@@ -311,9 +328,45 @@ export class Refractor {
     const w = o.w || Math.round(el.offsetWidth);
     const h = o.h || Math.round(el.offsetHeight);
     if (w < 4 || h < 4) return;
+    if (!now && !this.maps.has(this.mapKeyOf(w, h, o.outward, o.look ? o.look.bezel : BEZEL_RATIO, o.look ? o.look.spread : REFRACT_SPREAD, (o.look && o.look.lens) || LENS_DEFAULT, BEZEL_MAX))) {
+      this.queueBake(el);
+      return;
+    }
     const id = this.filterFor(w, h, o.strength, o.chroma, o.outward, el.ownerDocument, o.look ? o.look.bezel : BEZEL_RATIO, o.look ? o.look.spread : REFRACT_SPREAD, o.look && o.look.lens);
     const v = `url(#${id})`;
     if (el.style.getPropertyValue("--lg-refract") !== v) el.style.setProperty("--lg-refract", v);
+  }
+
+  // 쉬는 틈에 구워 건다 (한 번에 쉬는 시간 안에서만, 남으면 다음 쉬는 틈에)
+  queueBake(el: HTMLElement) {
+    this.bakeQueue.add(el);
+    if (this.bakeIdle) return;
+    const win = el.ownerDocument.defaultView || window;
+    const idle = (fn: (dl?: IdleDeadline) => void) => (win.requestIdleCallback ? win.requestIdleCallback(fn, { timeout: 1000 }) : win.setTimeout(fn, 50));
+    const run = (dl?: IdleDeadline) => {
+      this.bakeIdle = 0;
+      if (!this.enabled) return this.bakeQueue.clear();
+      const t0 = performance.now();
+      for (const e of this.bakeQueue) {
+        // 쉬는 틈이 없어 시간이 다 돼 불렸으면 조금만 굽고 다시 기다린다: 가장 바쁠 때 줄 선 것을 한꺼번에 구웠다
+        if (dl && (dl.didTimeout ? performance.now() - t0 > 6 : dl.timeRemaining() < 4)) break;
+        this.bakeQueue.delete(e);
+        if (e.lgRefract && this.tracked.has(e)) this.update(e, true);
+      }
+      if (this.bakeQueue.size) this.bakeIdle = 1;
+      if (this.bakeQueue.size) idle(run);
+    };
+    this.bakeIdle = 1;
+    idle(run);
+  }
+
+  // 지도 캐시 키 (filterFor 와 같은 규칙)
+  mapKeyOf(w: number, h: number, outward: boolean, bezel: number, spread: number, lens: LensShape, bezelMax: number) {
+    if (outward) {
+      const lensTag = lens === LENS_DEFAULT ? "lens" : `lens-${[lens.minify, lens.flat, lens.edge, lens.reach, lens.shape || 2].join("-").replace(/\./g, "p")}${lens.line ? "-ln" : ""}${lens.box ? "-bx" : ""}`;
+      return `${w}x${h}-${lensTag}`;
+    }
+    return `${w}x${h}-b${Math.round(bezel * 100)}-s${Math.round(spread * 100)}-m${Math.round(bezelMax * 10)}`;
   }
 
   // bezel: 굴절이 일어나는 가장자리 폭 (반지름 대비 비율)
@@ -329,7 +382,7 @@ export class Refractor {
     const lensTag = lens === LENS_DEFAULT ? "lens" : `lens-${[lens.minify, lens.flat, lens.edge, lens.reach, lens.shape || 2].join("-").replace(/\./g, "p")}${lens.line ? "-ln" : ""}${lens.box ? "-bx" : ""}`;
     const bm = Math.round(bezelMax * 10);
     const shade = outward && !chroma && shadeTag ? shadeTag : "";
-    const mapKey = outward ? `${w}x${h}-${lensTag}` : `${w}x${h}-b${bz}-s${sp}-m${bm}`;
+    const mapKey = this.mapKeyOf(w, h, outward, bezel, spread, lens, bezelMax);
     // 변위 맵 캐시는 최근에 쓴 MAP_CACHE 개만 남긴다. 쓸 때마다 맨 뒤로 옮겨, 오래 안 쓴 것부터 버린다
     // (예전엔 들어온 순서대로 버려 자주 쓰는 지도부터 밀려났고, 애니메이션 중에 다시 굽느라 끊겼다, 검토 지적.
     // 탭 렌즈 하나가 미리 굽는 크기만 60개 남짓이라 개수도 늘렸다)
@@ -345,13 +398,22 @@ export class Refractor {
     if (outward) strength = baked.scale;
     const key = outward ? `lg-rf-${w}x${h}-${lensTag}${shade ? `-sh${shade}` : ""}` : `lg-rf-${w}x${h}-${String(strength).replace(/\./g, "p")}${chroma ? "c" : ""}-b${bz}-s${sp}-m${bm}`;
     const st = this.store(doc);
-    if (st.filters.has(key)) return key;
+    const kept = st.filters.get(key);
+    if (kept) {
+      // 최근에 쓴 것을 뒤로: 넘칠 때 앞(오래 안 쓴 것)부터 지운다
+      st.filters.delete(key);
+      st.filters.set(key, kept);
+      return key;
+    }
     const f = doc.createElementNS(SVG_NS, "filter");
     f.setAttribute("id", key);
     f.setAttribute("x", "0");
     f.setAttribute("y", "0");
-    f.setAttribute("width", String(w));
-    f.setAttribute("height", String(h));
+    // 필터 범위는 알약보다 FILTER_PAD 만큼 넉넉히: 유리 층(::after)은 테두리 칸만큼 사방으로 커서(inset -0.8px) 알약 크기로 맞추면
+    // 오른쪽·아래 끝이 필터 밖으로 빠져 뒤가 그대로 비쳤다. 회색 위에선 안 보이고 폴더 색 탭 줄 위에서 외곽선이 잘린 것처럼 보였다 (사용자 지적).
+    // 늘어난 곳은 아래 무변위 바탕이 채운다
+    f.setAttribute("width", String(w + FILTER_PAD + FILTER_SLACK_W));
+    f.setAttribute("height", String(h + FILTER_PAD));
     f.setAttribute("filterUnits", "userSpaceOnUse");
     f.setAttribute("color-interpolation-filters", "sRGB");
 
@@ -379,9 +441,9 @@ export class Refractor {
     comp.setAttribute("result", "map");
     f.appendChild(comp);
 
-    const disp = (scale: number, result: string) => {
+    const disp = (scale: number, result: string, input = "SourceGraphic") => {
       const d = doc.createElementNS(SVG_NS, "feDisplacementMap");
-      d.setAttribute("in", "SourceGraphic");
+      d.setAttribute("in", input);
       d.setAttribute("in2", "map");
       d.setAttribute("scale", String(scale));
       d.setAttribute("xChannelSelector", "R");
@@ -418,6 +480,24 @@ export class Refractor {
       keep("db", 2, "b");
       blend("r", "g", "rg");
       blend("rg", "b");
+    } else if (shade && Platform.isPhone) {
+      // 휴대폰: 뒤 화면에 그늘 그림(알약 자리만 비운 옅은 검정)을 먼저 얹고 한 번만 휜다. 아래 데스크톱 방식은 그림도 따로 휘고 흐리고 섞느라
+      // 렌즈가 움직이는 동안 끊겼다 (사용자 지적, 휴대폰 측정: 프레임 간격 평균 약 23ms, 그늘을 빼면 약 16ms).
+      // 렌즈 뒤에 그늘 요소를 까는 방법은 렌즈가 제 모양 밖에서 끌어오는 끝부분이 밝게 남아 쓰지 않는다
+      const ci = doc.createElementNS(SVG_NS, "feImage");
+      ci.setAttribute("preserveAspectRatio", "none");
+      ci.setAttribute("result", "cimg");
+      ci.setAttribute("data-lg-shade", "1");
+      f.setAttribute("data-lg-w", String(w));
+      f.setAttribute("data-lg-h", String(h));
+      f.appendChild(ci);
+      const c = doc.createElementNS(SVG_NS, "feComposite");
+      c.setAttribute("in", "cimg");
+      c.setAttribute("in2", "SourceGraphic");
+      c.setAttribute("operator", "over");
+      c.setAttribute("result", "dark");
+      f.appendChild(c);
+      disp(strength, "out", "dark");
     } else if (shade) {
       disp(strength, "out");
       // 알약 모양 그림 (렌즈 좌표, 자리·크기·그림은 렌즈가 매 프레임 shadeAt 으로 넣는다)
@@ -467,15 +547,31 @@ export class Refractor {
 
     st.defs.appendChild(f);
     st.filters.set(key, f);
-    if (st.filters.size > 80) this.pruneFilters(doc, st, key);
+    if (st.filters.size > FILTER_CACHE) this.pruneFilters(doc, st, key);
     return key;
   }
 
   // 렌즈 그늘 필터의 알약 모양 그림을 지금 자리로 (렌즈 좌표). 같은 값이면 쓰지 않는다 (쓰면 필터를 다시 계산한다)
-  shadeAt(doc: Document, id: string, x: number, y: number, w: number, h: number, rx: number) {
+  // bar: 찌그러뜨리기 전 알약 크기 (휴대폰은 이 크기의 그림 하나를 늘려 쓴다: 그림이 바뀌지 않아 다시 읽지 않는다)
+  shadeAt(doc: Document, id: string, x: number, y: number, w: number, h: number, rx: number, bar: { width: number; height: number }) {
     const f = this.store(doc).filters.get(id);
     const ci = f && f.querySelector('[data-lg-shade="1"]');
     if (!ci) return;
+    if (Platform.isPhone) {
+      const M = SHADE_PAD, bw = bar.width, bh = bar.height, n = (v: number) => v.toFixed(2);
+      const r = Math.min(bw / 2, (rx * bw) / w);
+      // 필터 값이 바뀌면 필터를 통째로 다시 만든다: 위아래 자리는 0.5px 단위로 묶고, 렌즈가 알약의 곧은 부분에 있는 동안은
+      // 가로 자리가 그림에 영향을 주지 않으므로 가운데에 고정해 값이 그대로 있게 한다
+      const lw = parseFloat(f.getAttribute("data-lg-w")), lh = parseFloat(f.getAttribute("data-lg-h"));
+      const top = Math.round(((lh - h) / 2) * 2) / 2;
+      const ky = (lh - top * 2) / bh;
+      const mid = x + rx < -SHADE_SLACK && x + w - rx > lw + SHADE_SLACK;
+      const kx = mid ? 1 : w / bw;
+      const left = mid ? (lw - bw) / 2 : x;
+      const at: Record<string, string> = { href: this.shadePic(bw, bh, r), x: n(left - M * kx), y: n(top - M * ky), width: n((bw + M * 2) * kx), height: n((bh + M * 2) * ky) };
+      for (const [k, v] of Object.entries(at)) if (ci.getAttribute(k) !== v) ci.setAttribute(k, v);
+      return;
+    }
     const W = Math.max(1, Math.round(w)), H = Math.max(1, Math.round(h));
     const R = Math.min(W / 2, Math.round(rx)), Ry = H / 2;
     const href = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><rect width="${W}" height="${H}" rx="${R}" ry="${Ry}" fill="#fff"/></svg>`)}`;
@@ -489,14 +585,44 @@ export class Refractor {
     set("height", String(H));
   }
 
-  // 필터가 많이 쌓이면 지금 어떤 요소도 쓰지 않는 것을 지운다
+  // 휴대폰 그늘 그림: 알약 자리만 비운 옅은 검정. 벡터(SVG)로 두면 필터 값이 바뀌는 프레임마다 다시 그려 느려서, 한 번 그린 PNG 로 둔다
+  shadePic(w: number, h: number, r: number) {
+    const key = [w, h, r].map((v) => v.toFixed(1)).join("x");
+    const pics = (this.shadeImg = this.shadeImg || new Map<string, string>());
+    const had = pics.get(key);
+    if (had) return had;
+    const M = SHADE_PAD, k = 2; // 1px 보다 곱게
+    const cv = createEl("canvas");
+    cv.width = Math.round((w + M * 2) * k);
+    cv.height = Math.round((h + M * 2) * k);
+    const ctx = cv.getContext("2d");
+    ctx.scale(cv.width / (w + M * 2), cv.height / (h + M * 2));
+    ctx.fillStyle = `rgb(0 0 0 / ${LENS_SHADE})`;
+    ctx.beginPath();
+    ctx.rect(0, 0, w + M * 2, h + M * 2);
+    ctx.moveTo(M + w - r, M);
+    ctx.ellipse(M + w - r, M + h / 2, r, h / 2, 0, -Math.PI / 2, Math.PI / 2);
+    ctx.ellipse(M + r, M + h / 2, r, h / 2, 0, Math.PI / 2, (Math.PI * 3) / 2);
+    ctx.closePath();
+    ctx.fill("evenodd");
+    const url = cv.toDataURL();
+    if (pics.size >= 4) pics.delete(pics.keys().next().value as string);
+    pics.set(key, url);
+    return url;
+  }
+
+  // 필터가 많이 쌓이면 지금 어떤 요소도 쓰지 않는 것을 오래된 것부터 지운다 (예전엔 안 쓰는 것을 모두 지워, 미리 만들어 둔 탭 렌즈 필터를
+  // 전환 중에 다시 만들었다)
   pruneFilters(doc: Document, st: FilterStore, keep: string) {
     const inUse = new Set([keep]);
     doc.querySelectorAll<HTMLElement>('[style*="lg-rf-"]').forEach((el: HTMLElement) => {
       const m = (el.getAttribute("style") || "").match(/lg-rf-[^)\s;]+/g);
       if (m) m.forEach((id: string) => inUse.add(id));
     });
+    // 멈춰 둔 동안(setPaused) 요소에서 떼어 둔 필터도 곧 다시 쓴다
+    if (this.held) for (const v of this.held.values()) (v.match(/lg-rf-[^)\s;]+/g) || []).forEach((id) => inUse.add(id));
     for (const [id, node] of st.filters) {
+      if (st.filters.size <= FILTER_CACHE * 0.75) break;
       if (inUse.has(id)) continue;
       node.remove();
       st.filters.delete(id);
@@ -507,7 +633,7 @@ export class Refractor {
     const cv = createEl("canvas");
     cv.width = w;
     cv.height = h;
-    const ctx = cv.getContext("2d");
+    const ctx = cv.getContext("2d", { willReadFrequently: true }); // 점을 써 넣고 바로 그림으로 읽는다: GPU 에 두면 되읽는 값이 더 든다 (그림은 같다)
     const img = ctx.createImageData(w, h);
     const d = img.data;
 
@@ -641,7 +767,7 @@ export class Refractor {
     const cv = createEl("canvas");
     cv.width = w;
     cv.height = h;
-    const ctx = cv.getContext("2d");
+    const ctx = cv.getContext("2d", { willReadFrequently: true }); // 점을 써 넣고 바로 그림으로 읽는다: GPU 에 두면 되읽는 값이 더 든다 (그림은 같다)
     const img = ctx.createImageData(w, h);
     const d = img.data;
     for (let j = 0; j < w * h; j++) {

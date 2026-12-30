@@ -1,6 +1,6 @@
-import { Menu, Platform } from "obsidian";
-import { els, strs, menuKey, layoutBottom, unitVec, isEl, placeSugg } from "./util";
-import { BASES_MENU_BTN, MORPH_DASH, MENU_DROP, EASE, MENU_MOVE_MS, MENU_POP } from "./constants";
+import { Menu, Platform, type WorkspaceLeaf } from "obsidian";
+import { INJECTED, els, strs, menuKey, layoutBottom, unitVec, isEl, placeSugg } from "./util";
+import { BASES_MENU_BTN, MORPH_DASH, MENU_DROP, PHONE_MORE, PHONE_VAULT, EASE, MENU_MOVE_MS, MENU_POP } from "./constants";
 import type { GlassShelfPlugin } from "./host";
 import type { PressInfo } from "./internal";
 
@@ -16,7 +16,8 @@ function itemTop(el: HTMLElement, menu: HTMLElement) {
 // 끝이 둥글고 밑동이 몸통 윗선으로 짧게 퍼진다. cx = 화살표 가운데, yb = 밑동(몸통 윗선 가운데) 높이
 const ARROW_H = 11; // 화살표 높이 (꼭짓점 기준, 둥글린 끝은 조금 낮다). CSS .lg-menu-arrow 의 margin-top 과 같게
 const ARROW_W = 10; // 밑동 반폭 (퍼지는 곡선 제외). macOS 창 정렬 팝오버 화살표처럼 낮고 넓게, 끝은 크게 둥글게 (사용자 요청: 정삼각형은 홀쭉했다)
-const HI_REACH = 0.6; // 메뉴 하이라이트가 모서리 곡선을 따라 도는 몫 (사용자 요청: 곡선 중간을 살짝 넘게)
+const HI_REACH = 0.85; // 메뉴 하이라이트가 모서리 곡선을 따라 도는 몫 (사용자 요청: 옅어짐이 길게 뻗게, 예전 0.6)
+const HI_STOPS = [0, 0.25, 0.65, 1]; // 끝에서 가장 밝은 구간까지 옅어지는 진하기
 const ARROW_R = 5.5; // 끝과 밑동(몸통 윗선과 만나는 곳)을 둥글리는 반지름. 둘 다 같은 반지름 (사용자 요청: 진짜 같은 곡률)
 // 밑동 곡선이 윗선에서 시작하는 곳까지의 거리 (반지름 ARROW_R, 밑동 안쪽 각 180° − atan(높이/반폭))
 function arrowBaseT(yb: number) {
@@ -188,7 +189,9 @@ export const menusMethods = {
         const list = target && target.closest<HTMLElement>(".mod-root .workspace-tab-header-tab-list");
         const tabMenu = target && target.closest<HTMLElement>(".lg-tab-menu");
         const pathMenu = target && target.closest<HTMLElement>(".lg-path-menu");
-        if (list) this.placeUnderTabBar(menu, list, null);
+        // 오른쪽 끝은 탭 목록 버튼이 든 버튼 묶음 알약 오른쪽 끝에: 탭 묶음 끝 기준이면 위젯 방식에서 툴바만 창 끝까지 늘어나
+        // 메뉴가 원래 자리에 떴다 (사용자 지적)
+        if (list) this.placeUnderTabBar(menu, list, list.closest<HTMLElement>(".lg-tab-tools") || list);
         // 경로 알약 ≡ 는 알약 왼쪽 끝에 있어 메뉴도 알약 왼쪽 끝에 맞춘다 (사용자 요청)
         else if (pathMenu) this.placeUnderTabBar(menu, pathMenu, pathMenu.closest<HTMLElement>(".lg-path-pill"), true);
         else if (tabMenu) this.placeUnderTabBar(menu, tabMenu, tabMenu.closest<HTMLElement>(".workspace-tab-header"));
@@ -244,6 +247,7 @@ export const menusMethods = {
         menu.lgReady = true;
         // 컴팩트 모드면 호버 판이 항목을 따라 미끄러지지 않는다: 올린 항목이 바로 강조색으로 칠해진다 (테마 body.lg-rm, 사용자 요청)
         if (!this.reduceMotion()) this.followHover(menu);
+        if (!Platform.isMobile) this.softMouse(menu);
       }
     };
     win.requestAnimationFrame(() => run(0));
@@ -252,21 +256,23 @@ export const menusMethods = {
   // 하위 메뉴를 부모 메뉴의 고른 항목 끝에 닿게 옮긴다. 오른쪽으로 열렸으면 왼쪽으로, 왼쪽으로 열렸으면 오른쪽으로
   tuckSubmenu(this: GlassShelfPlugin, menu: HTMLElement) {
     const doc = menu.ownerDocument;
-    const r = menu.getBoundingClientRect();
     const parents = els(doc.querySelectorAll<HTMLElement>(".menu")).filter((m) => m !== menu && !m.classList.contains("lg-menu-ghost"));
     const parent = parents[parents.length - 1];
     if (!parent) return;
     const pr = parent.getBoundingClientRect();
     const item = parent.querySelector<HTMLElement>(".menu-item.selected") || parent.querySelector<HTMLElement>(".menu-item.has-submenu:hover");
     if (!item) return;
-    const ir = item.getBoundingClientRect();
-    let dx = 0;
-    if (r.left >= pr.right - 4) dx = ir.right - r.left;
-    else if (r.right <= pr.left + 4) dx = ir.left - r.right;
-    if (Math.abs(dx) >= 0.5) {
-      const left = parseFloat(menu.style.left);
-      menu.style.left = `${((Number.isFinite(left) ? left : menu.offsetLeft) + dx).toFixed(1)}px`;
-    }
+    // 하위 메뉴의 옆 테두리 선이 부모 메뉴의 고른 항목 강조(호버 판이 있으면 그 판) 옆 끝에 닿게 한다 (사용자 요청).
+    // 하위 메뉴는 커지는 중(transform)이라 화면 좌표 대신 배치 값(left·offsetWidth)으로 잰다. 예전엔 화면 좌표로 재고
+    // "부모 오른쪽 끝 4px 안"으로 방향을 갈라, 부모와 겹쳐 열린 하위 메뉴(컴팩트 모드를 끈 넓은 메뉴)는 옮기지 못했다
+    const hl = parent.querySelector<HTMLElement>(".lg-menu-hl");
+    const ir = (hl && hl.offsetWidth ? hl : item).getBoundingClientRect();
+    const styleLeft = parseFloat(menu.style.left);
+    const left = Number.isFinite(styleLeft) ? styleLeft : menu.offsetLeft;
+    const width = menu.offsetWidth;
+    const toRight = left + width / 2 >= pr.left + pr.width / 2;
+    const dx = toRight ? ir.right - left : ir.left - (left + width);
+    if (Math.abs(dx) >= 0.5) menu.style.left = `${(left + dx).toFixed(1)}px`;
     // 세로: 아래로 열렸으면 첫 항목을 고른 항목과 같은 높이로, 위로 열렸으면(밑에 공간 없음) 마지막 항목 아래끝을
     // 고른 항목 아래끝에 맞춘다 (사용자 요청). 메뉴는 커지는 중이라 화면 좌표 대신 offset 으로 잰다
     const items = menu.querySelectorAll<HTMLElement>(".menu-item");
@@ -316,6 +322,7 @@ export const menusMethods = {
       placeSugg(pop, cx - w / 2, cy - host.offsetHeight / 2 + input.offsetTop + input.offsetHeight, w);
       host.style.setProperty("--lg-sugg-h", `${pop.offsetHeight}px`);
     };
+    host.lgSuggPlace = place;
     const ro = new win.ResizeObserver(place);
     ro.observe(pop);
     // Obsidian 이 목록 자리를 다시 넣으면(style) 차이를 다시 잰다
@@ -329,7 +336,7 @@ export const menusMethods = {
       // 기준점 = 검색창 가운데 (제안 목록 왼쪽 위 기준 좌표)
       const oy = host.offsetHeight / 2 - (input.offsetTop + input.offsetHeight);
       pop.style.transformOrigin = `${(host.offsetWidth / 2).toFixed(1)}px ${oy.toFixed(1)}px`;
-      const a = pop.animate([{ offset: 0.34, scale: p.k.toFixed(3) }, { offset: 0.46, scale: p.k.toFixed(3) }], p.opt);
+      const a = this.holdable(pop.animate([{ offset: 0.34, scale: p.k.toFixed(3) }, { offset: 0.46, scale: p.k.toFixed(3) }], p.opt), [0.34, 0.46]);
       a.currentTime = since;
     }
     const done = new win.MutationObserver(() => {
@@ -339,6 +346,7 @@ export const menusMethods = {
       moved.disconnect();
       host.style.removeProperty("--lg-sugg-h");
       host.classList.remove("lg-sugg-host");
+      if (host.lgSuggPlace === place) host.lgSuggPlace = null;
       this.releasePop(pop);
     });
     done.observe(doc.body, { childList: true });
@@ -525,6 +533,9 @@ export const menusMethods = {
       menu.classList.remove("lg-menu-morph");
       return;
     }
+    // 휴대폰 서랍 ···: 오른쪽 옆 버튼(설정·동기화)까지 덮는 오른쪽 아래 꼭짓점에서 위로 연다 (사용자 요청). 위에 자리가 모자라면 안에서 스크롤
+    const more = src.matches(PHONE_MORE);
+    if (more) menu.style.maxHeight = `${b.bottom - Math.max(8, parseFloat(win.getComputedStyle(menu.ownerDocument.body).getPropertyValue("--safe-area-inset-top")) || 0)}px`;
     const W = Math.max(menu.offsetWidth, b.width);
     const H = Math.max(menu.offsetHeight, b.height);
     // 최소 폭은 고정 폭으로 바꾼다: 최소 폭이 남아 있으면 넓어지기·줄어들기 애니메이션의 폭이 그 아래로 못 내려가
@@ -536,13 +547,13 @@ export const menusMethods = {
     menu.classList.add("lg-morph-w");
     // 커뮤니티 찾기 창 정렬 메뉴는 버튼에서 오른쪽 아래로 연다(사용자 요청). 아래 자리가 모자라면 위로
     const downFirst = src.matches(".mod-community-modal .community-modal-search > .clickable-icon");
-    const top = drop
+    const top = more ? b.bottom - H : drop
       ? (up ? b.bottom - H : b.top)
       : downFirst
         ? (b.top + H <= win.innerHeight - 8 ? b.top : Math.max(8, b.bottom - H))
         : (b.bottom - H >= 8 ? b.bottom - H : b.top);
     // 보관함 메뉴는 창 왼쪽 끝에서 16px 띄운다: 버튼 자리(10px)에 붙여 열면 왼쪽이 너무 붙어 보였다 (사용자 지적)
-    const left = drop ? Math.max(8, b.right - W) : src.matches(".workspace-drawer-vault-switcher") ? Math.max(16, b.left) : b.left;
+    const left = more ? Math.max(8, this.moreRight(src) - W) : drop ? Math.max(8, b.right - W) : src.matches(PHONE_VAULT) ? 16 : src.matches(".workspace-drawer-vault-switcher") ? Math.max(16, b.left) : b.left;
     const anchor: "left" | "right" = drop ? "right" : "left";
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
@@ -557,7 +568,8 @@ export const menusMethods = {
     menu.lgSrc = src;
     menu.lgMorph = { ux, uy, dot, anchor };
     // 드롭다운은 제자리에 그대로 두고 메뉴만 허공에서 넓어져 나온다 (사용자 요청)
-    if (!drop) {
+    // 휴대폰 보관함 이름도 버튼이 아니라 글자라 그대로 두고 메뉴만 그 위에 띄운다 (사용자 요청)
+    if (!drop && !src.matches(PHONE_VAULT)) {
       if (src.lgHide) src.lgHide.cancel();
       src.lgHide = this.dashOut(src, ux, uy);
     }
@@ -571,6 +583,10 @@ export const menusMethods = {
       const pr = picked.getBoundingClientRect();
       const ir = inner.getBoundingClientRect();
       inner.scrollTop += pr.top - ir.top - (inner.clientHeight - pr.height) / 2;
+    }
+    if (Platform.isPhone) {
+      this.scaleBox(menu, inner, dot, full, true);
+      return;
     }
     // 창이 작은 동안 안의 내용이 따라 줄지 않게 크기를 잠시 고정한다
     if (inner) this.pinSize(inner);
@@ -611,6 +627,7 @@ export const menusMethods = {
     const stroke = svg.querySelector<SVGPathElement>(".lg-arrow-stroke");
     if (!fill || !stroke) return 0;
     let lastAx = 0;
+    let lastTo = "";
     const sync = () => {
       if (!menu.isConnected) {
         if (menu.lgArrowRo) menu.lgArrowRo.disconnect();
@@ -624,7 +641,8 @@ export const menusMethods = {
       const W = parseFloat(cs.width) || menu.offsetWidth;
       // 화면에 고정된 창(fixed: 메뉴)은 계산된 left·top 이 화면 좌표라 애니메이션(transform)에 흔들리지 않는다.
       // 다른 상자 안에 놓인 창(캔버스 도구 막대 등)은 화면 위치로 잰다
-      const fixed = cs.position === "fixed";
+      // 링크 미리보기는 body 바로 아래 absolute 라 계산된 left 가 화면 좌표와 같다: fixed 처럼 다룬다
+      const fixed = cs.position === "fixed" || (cs.position === "absolute" && menu.parentElement === menu.ownerDocument.body);
       const mrect = menu.getBoundingClientRect();
       let left = fixed ? parseFloat(cs.left) : mrect.left;
       if (!Number.isFinite(left)) left = mrect.left;
@@ -640,6 +658,18 @@ export const menusMethods = {
       const Hb = parseFloat(cs.height) || menu.offsetHeight;
       const half = ARROW_W + ARROW_R; // 밑동 곡선까지 넉넉히 (곡선은 ARROW_R 보다 짧다)
       const lo = R + half;
+      // 링크 미리보기: 링크가 창 끝 가까이 있으면 화살표가 모서리 곡선을 피해 안쪽(lo)에 붙어 링크를 비껴 가리켰다 (사용자 지적: 각주).
+      // 화살표를 모서리 쪽으로 미는 대신 창을 옆으로 옮겨 화살표가 링크 가운데를 가리키게 한다 (화면 밖으로는 안 옮긴다).
+      // 창 자리를 바꾸면 style 감시가 다시 부르지만, 그때는 옮길 거리가 0이라 멈춘다
+      if (b && W > lo * 2 && menu.classList.contains("hover-popover") && menu.parentElement === menu.ownerDocument.body) {
+        const want = b.left + b.width / 2 - left;
+        const shift = want < lo ? want - lo : want > W - lo ? want - (W - lo) : 0;
+        const nl = Math.max(4, Math.min(win.innerWidth - W - 4, left + shift));
+        if (Math.abs(nl - left) > 0.5) {
+          menu.style.left = `${nl.toFixed(2)}px`;
+          left = nl;
+        }
+      }
       const ax = W > lo * 2 ? Math.max(lo, Math.min(W - lo, b ? b.left + b.width / 2 - left : W / 2)) : W / 2;
       const down = !!b && top + Hb / 2 < b.top + b.height / 2;
       if (menu.classList.contains("lg-arrow-down") !== down) menu.classList.toggle("lg-arrow-down", down);
@@ -678,6 +708,15 @@ export const menusMethods = {
       menu.lgArrowAt = { ax, down };
       this.menuHi(menu);
       lastAx = ax;
+      // 팝오버(popArrow)는 커지는 기준점을 화살표 끝에 둔다. 내용이 들어와 창 높이가 바뀌면 모서리 곡률과 화살표 자리가 바뀌어 기준점도 따라 옮긴다
+      if (menu.classList.contains("lg-menu-arrow")) {
+        const to = `${ax.toFixed(1)}px ${down ? `calc(100% + ${ARROW_H}px)` : `-${ARROW_H}px`}`;
+        // 브라우저가 적은 값을 다르게 다듬어 돌려줄 수 있어(calc), 읽은 값 대신 마지막으로 쓴 값과 견준다 (style 감시 되먹임 방지)
+        if (lastTo !== to) {
+          menu.style.transformOrigin = to;
+          lastTo = to;
+        }
+      }
       // 메뉴 윗선(아래 화살표면 아랫선)을 비울 자리: 화살표 밑동 곡선이 그 선에서 시작하는 두 곳 (CSS). 값이 같으면 쓰지 않는다(style 감시 되먹임 방지)
       const gap = ARROW_W + arrowBaseT(ARROW_H + lw / 2);
       const gl = `${(ax - gap).toFixed(2)}px`;
@@ -718,7 +757,7 @@ export const menusMethods = {
       const defs = hi.createSvg("defs");
       for (const [k, c] of [["t", "--lg-hi-t-c"], ["b", "--lg-hi-b-c"]]) {
         const g = defs.createSvg("linearGradient", { cls: `lg-hi-g${k}`, attr: { id: `${gid}-${k}`, gradientUnits: "userSpaceOnUse", y1: "0", y2: "0" } });
-        for (let i = 0; i < 4; i++) g.createSvg("stop", { attr: { style: `stop-color: var(${c})` } });
+        for (let i = 0; i < HI_STOPS.length * 2; i++) g.createSvg("stop", { attr: { style: `stop-color: var(${c})` } });
       }
       hi.createSvg("path", { cls: "lg-hi-top", attr: { fill: "none", stroke: `url(#${gid}-t)`, "stroke-width": "1" } });
       hi.createSvg("path", { cls: "lg-hi-bot", attr: { fill: "none", stroke: `url(#${gid}-b)`, "stroke-width": "1" } });
@@ -794,15 +833,18 @@ export const menusMethods = {
     bot.setAttribute("d", line(!!at && at.down));
     // 아랫선은 윗선 모양을 위아래로 뒤집는다 (층 가운데 기준)
     bot.setAttribute("transform", `matrix(1 0 0 -1 0 ${f(Hb + M * 2)})`);
-    // 끝으로 갈수록 옅게: 곡선 끝(0) → 곡선 가운데쯤(1). 위아래 같은 그라데이션, 색은 위아래 따로
+    // 끝으로 갈수록 옅게: 곡선 끝(0) → 곡선이 꺾이기 전(1, 테마 --lg-hi-d 와 같은 자리, 사용자 요청). 위아래 같은 그라데이션, 색은 위아래 따로
     const xe = pt(p0)[0];
-    const xm = pt((p0 + Math.PI / 2) / 2)[0];
+    const xd = Math.min(W / 2, Math.max(40, W * 0.2));
+    const n0 = HI_STOPS.length;
     grads.forEach((grad) => {
       grad.setAttribute("x1", "0");
       grad.setAttribute("x2", f(W));
       grad.querySelectorAll("stop").forEach((st, i) => {
-        st.setAttribute("offset", String([xe / W, xm / W, 1 - xm / W, 1 - xe / W][i]));
-        st.setAttribute("stop-opacity", i === 0 || i === 3 ? "0" : "1");
+        const k = i < n0 ? i : n0 * 2 - 1 - i;
+        const at0 = (xe + ((xd - xe) * k) / (n0 - 1)) / W;
+        st.setAttribute("offset", String(i < n0 ? at0 : 1 - at0));
+        st.setAttribute("stop-opacity", String(HI_STOPS[k]));
       });
     });
   },
@@ -858,11 +900,59 @@ export const menusMethods = {
     ctl.appendChild(cards);
   },
 
+  // 휴대폰 서랍 맨 아래 줄에서 보이는 버튼들의 오른쪽 끝 (··· 옆의 설정·동기화 버튼)
+  moreRight(this: GlassShelfPlugin, btn: HTMLElement): number {
+    const drawer = btn.closest<HTMLElement>(".workspace-drawer");
+    const icons = drawer ? els(drawer.querySelectorAll<HTMLElement>(".workspace-drawer-header .workspace-drawer-header-icon")) : [];
+    return Math.max(btn.getBoundingClientRect().right, ...icons.map((i) => i.getBoundingClientRect()).filter((r) => r.width > 0).map((r) => r.right));
+  },
+
+  // 휴대폰에서 시트가 아니라 그 자리에 뜨는 목록 메뉴 (Obsidian 1.16.2 가 select 를 이렇게 연다. 서랍의 보관함 이름).
+  // 보관함 이름은 데스크톱 보관함 버튼과 같은 점에서 메뉴가 펼쳐져 이름 자리를 덮는다. 이름은 글자라 움직이지 않는다 (사용자 요청)
+  phonePop(this: GlassShelfPlugin, menu: HTMLElement) {
+    const doc = menu.ownerDocument;
+    const src = menu.matches(".lg-more-menu") ? doc.querySelector<HTMLElement>(`${PHONE_MORE}.has-active-menu`) : doc.querySelector<HTMLSelectElement>("select.has-active-menu");
+    if (!src) return;
+    this.phoneSubs(menu);
+    menu.classList.add("lg-menu-morph");
+    // Obsidian 이 처음 놓은 자리 기준의 높이 제한은 자리를 옮기면 맞지 않는다
+    menu.style.removeProperty("max-height");
+    if (src.instanceOf(HTMLSelectElement)) src.lgPickIdx = src.selectedIndex;
+    const name = src.closest<HTMLElement>(PHONE_VAULT);
+    if (name) menu.setCssStyles({ minWidth: "250px" });
+    // 메뉴 바깥을 누르면 닫기만 한다: 막이 없으면 밑에 있던 폴더·문서까지 눌렸다 (휴대폰 확인)
+    const shield = createDiv({ cls: [INJECTED, "lg-sub-shield"] });
+    shield.addEventListener("mousedown", (e) => e.stopPropagation());
+    shield.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.tellMenus(doc.body, "click");
+    });
+    doc.body.insertBefore(shield, menu);
+    menu.lgLift = () => {
+      menu.lgLift = null;
+      shield.remove();
+    };
+    try {
+      this.morphMenu(menu, name || src);
+    } catch (err) {
+      console.error("[glass-shelf] menu", err);
+    } finally {
+      menu.classList.add("lg-menu-ready");
+      this.menuHi(menu);
+      this.layerStill(menu);
+      menu.lgReady = true;
+    }
+  },
+
   // 메뉴가 닫히면(Obsidian 이 떼어 낸 직후, 그리기 전) 똑같은 사본을 띄워 사라지는 모습을 그린다.
   // 보통 메뉴는 커졌던 기준점으로 줄며 흐려지고, 보관함 메뉴는 중간 지점으로 줄어든 뒤
   // 버튼이 거기서 나타나 메뉴 반대쪽으로 관성으로 지나쳤다가 제자리로 온다
   closeMenu(this: GlassShelfPlugin, menu: HTMLElement, doc: Document) {
     if (menu.lgSnap) return;
+    // 휴대폰에서 꾹 눌러 연 메뉴: 줄을 내려놓는 움직임이 메뉴 사본도 함께 내린다 (phone-row-menu.ts)
+    const lift = menu.lgLift;
+    const rides = !!lift && menu.matches(".lg-row-menu") && menu.lgReady && !menu.lgReplaced;
+    if (lift && !rides) lift();
     if (menu.lgRow && !menu.lgReplaced) menu.lgRow.classList.remove("lg-row-focus");
     if (!menu.lgReady || menu.lgReplaced) return;
     try {
@@ -882,14 +972,19 @@ export const menusMethods = {
         // 드롭다운은 움직이지 않으므로 돌아오는 동작이 없다. 메뉴는 열릴 때와 같은 드롭다운 가운데 점으로 줄어든다
         const drop = src.matches("select");
         const inner = ghost.querySelector<HTMLElement>(".menu-scroll");
-        if (inner) this.pinSize(inner);
-        if (inner) inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 60, easing: "ease-in", fill: "forwards" });
-        this.shrinkBox(ghost, inner && !drop ? [{ el: inner, anchor: anchor || "left", layout: true }] : [], full, dot).onfinish = () => ghost.remove();
+        if (Platform.isPhone) this.scaleBox(ghost, inner, dot, full, false).onfinish = () => ghost.remove();
+        else {
+          if (inner) this.pinSize(inner);
+          if (inner) inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 60, easing: "ease-in", fill: "forwards" });
+          this.shrinkBox(ghost, inner && !drop ? [{ el: inner, anchor: anchor || "left", layout: true }] : [], full, dot).onfinish = () => ghost.remove();
+        }
         if (src.lgHide) {
           src.lgHide.cancel();
           src.lgHide = null;
         }
-        if (!drop) this.dashBack(src, ux, uy, 110);
+        if (!drop && !src.matches(PHONE_VAULT)) this.dashBack(src, ux, uy, 110);
+      } else if (rides && lift) {
+        lift(ghost);
       } else {
         // 기준점은 화면 좌표로 기억해 둔 것을 사본 기준으로 바꿔 쓴다.
         // 부모도 같이 닫혔으면(이미 떼어짐) 한 몸처럼 가장 위에서 같이 닫힌 메뉴의 기준점, 하위 메뉴만 닫히면 자기 기준점
@@ -947,7 +1042,7 @@ export const menusMethods = {
     if (this.menuButtons && this.menuButtons.has(label)) return true;
     const svg = b.querySelector<HTMLElement>("svg");
     const icon = svg ? strs(svg.classList).join(" ") : "";
-    return /정렬|sort/i.test(label) || /lucide-(sort|arrow-up-narrow|arrow-down-narrow|arrow-up-down)/.test(icon);
+    return /정렬|sort/i.test(label) || /lucide-(sort|arrow-up-narrow|arrow-down-narrow|arrow-up-down|ellipsis|more-horizontal)/.test(icon);
   },
 
   // 메뉴 항목 목록 읽기: 제목·기호·체크·비활성·구분선
@@ -1007,10 +1102,23 @@ export const menusMethods = {
     });
   },
 
+  // 검색 탭의 추가 옵션 버튼 (Obsidian 1.16.2 부터): 원래 버튼은 테마가 숨겨 자리가 없어, 대신 누르면 메뉴가 화면 왼쪽 위에 열린다.
+  // 보기의 추가 옵션 메뉴를 보이는 버튼(anchor) 기준으로 연다. 이 버튼이 아니거나 옛 버전이면 false
+  openViewMore(this: GlassShelfPlugin, b: HTMLElement, anchor: HTMLElement): boolean {
+    if (!b.matches(".search-row > .clickable-icon") || !b.querySelector(".lucide-ellipsis, .lucide-more-horizontal")) return false;
+    const leaves: WorkspaceLeaf[] = [];
+    this.app.workspace.iterateAllLeaves((l) => void leaves.push(l));
+    const found = leaves.find((l) => l.view.containerEl.contains(b));
+    if (!found || typeof found.onOpenMoreOptionsMenu !== "function") return false;
+    found.onOpenMoreOptionsMenu(anchor);
+    return true;
+  },
+
   // 원래 버튼을 대신 눌러 준다. 원래 버튼이 여는 메뉴(정렬 등)는 anchor 아래(drop 만큼 띄워)에 뜬다.
   // Obsidian 메뉴는 부모로 정한 버튼이 화면에 없으면(0.5초마다 확인) 스스로 닫힌다. 버튼 줄은 숨겨 두었으므로
   // 메뉴가 떠 있는 동안 버튼 줄을 보이지 않게 자리만 잡아 둔다(.lg-nav-proxy). 메뉴가 닫히면(has-active-menu 해제) 푼다
   clickOriginal(this: GlassShelfPlugin, b: HTMLElement, anchor: HTMLElement, drop = MENU_DROP) {
+    if (this.openViewMore(b, anchor)) return;
     const r = anchor.getBoundingClientRect();
     const head = b.closest<HTMLElement>(".nav-header");
     window.setTimeout(() => {

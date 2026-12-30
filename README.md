@@ -22,7 +22,7 @@ The screenshots show the left panel tabs as a list with the path display on. Abo
 - Shows the current note's "folder / file" path above the tab bar
 - Moves the web viewer's address bar, reload and reading-mode buttons into the tab bar
 - Collapses the tab bar to the note title when you scroll down (Safari style)
-- Lens or list layout for panel tabs, wide tab bar, tab names
+- Lens, simple, list or widget style for panel tabs, chosen separately for the left and right panels, plus a wide tab bar and tab label options
 - Shrinks the Windows and Linux window controls into small dots
 
 <p align="center">
@@ -69,7 +69,7 @@ With the plugin on, a few buttons move. They work the same; only their place cha
 
 This is the tab bar with default settings. Above the left panel are the panel button pill and the Files / Search / Bookmarks tab pill; above the editor are the ribbon menu button, the path pill, the new tab pill and, below them, the editor tab pill; above the right panel are the panel buttons and the Outline / All properties / Backlinks / Outgoing links tab pill.
 
-Turn off **Wide tab bar** and **Show tab names** in the settings for a more compact tab bar.
+Turn off **Wide tab bar** and set **Tab labels** to **Icons only** in the settings for a more compact tab bar.
 
 ![Compact layout with panel tab names turned off](images/compact-layout.png)
 
@@ -88,7 +88,7 @@ Turn off **Wide tab bar** and **Show tab names** in the settings for a more comp
 ### Editor tab bar
 
 - **Back / forward**: right of the ribbon menu button. They appear only when there is somewhere to go.
-- **New tab (+), reading mode and tab list**: one pill on the right side of the tab bar. In tabs that have no reading mode, that button folds away and the pill gets narrower. The tab list button still opens the tab list and the tab stacking menu.
+- **Reading mode, new tab (+) and tab list**: one pill on the right side of the tab bar. In tabs that have no reading mode, that button folds away and the pill gets narrower. The tab list button still opens the tab list and the tab stacking menu.
 - **More options (≡)**: inside each tab. With the path display on, it moves to the right end of the path pill above the tab bar.
 - **Web viewer**: with the path display on, the address bar sits in the path pill and the pill widens while you edit. With it off, the tab shows only the domain; click it and that tab pill grows into an address bar in the middle of the tab bar. History suggestions appear right below the pill. Reload sits to the right of the path pill (left of the in-tab ≡ when the path is off), and the note's reading-mode button switches its icon to handle reading mode. (Desktop, tablet)
 
@@ -98,13 +98,13 @@ Change them in **Settings → Community plugins → Glass Shelf Companion**.
 
 | Setting | What it does |
 |---|---|
-| Tab switch effect | Lens: a lens slides between tabs / Simple: a plain accent-colored pill / List (desktop, tablet): one tab per row |
-| Panels using the list | With the list, choose the left panel, the right panel, or both |
+| Left / Right panel tab switch effect | Lens: a lens slides between tabs / Simple: a plain accent-colored pill / List (desktop, tablet): one tab per row / Widget (desktop): a rounded glass frame around each tab group |
 | Wide tab bar | Stretches the panel tab pill from edge to edge |
-| Show tab names | Puts the name next to each panel tab icon |
+| Tab labels | Shows icons only, icons and names, or names only on panel tabs |
 | Show path | "Folder / file" path above the editor tab bar |
 | Collapse tab bar on scroll | Folds the tab bar when you scroll down |
 | Immersive web view | In the web viewer, the page runs behind the tab bar, and the tab bar and buttons follow the page's background color |
+| Folder-colored tab bar | Colors the editor tab bar with the color of the note's folder (desktop, tablet) |
 
 ## Installation
 
@@ -113,7 +113,6 @@ Change them in **Settings → Community plugins → Glass Shelf Companion**.
 
 ## Supported platforms
 
-- **Built mainly for desktop (Windows) and Android.**
 - On phones, blur is turned off to keep things smooth, and menus that slide up from the bottom show gray groups on a white sheet.
 - On iPhone and iPad, refraction does not work, so only blur is applied.
 - On macOS, we recommend leaving Obsidian's Translucent window setting (Settings → Appearance → Advanced) off. With it on, translucent areas get painted over again each time they redraw and gradually turn darker. This is a limit on the Obsidian and Electron side that the theme and plugin cannot fix.

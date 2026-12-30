@@ -1,4 +1,4 @@
-import type { App, ColorComponent, Setting, SettingDefinition, SettingDefinitionItem, TextComponent } from "obsidian";
+import type { App, ColorComponent, Setting, SettingDefinition, SettingDefinitionItem, TextComponent, WorkspaceLeaf } from "obsidian";
 import { PluginSettingTab, Platform, setIcon, setTooltip, getLanguage, MarkdownRenderer, Component } from "obsidian";
 import type { GlassShelfPlugin } from "./host";
 import type { Palette, Settings } from "./settings";
@@ -64,6 +64,28 @@ const animate = (el: Element, attr: string, values: string, keyTimes: string, mo
   if (mode === "spline") a.setAttribute("keySplines", keyTimes.split(";").slice(1).map(() => "0.45 0 0.35 1").join(";"));
 };
 const drawTabAnim = (svg: Element, kind: string, move: boolean) => {
+  if (kind === "widget") {
+    // 패널 안 둥근 카드 둘이 위아래로 넘어가고(사용자 요청: 실제 위젯처럼), 카드 옆 편집창 쪽에 세로 점 표시
+    svgEl(svg, "rect", { x: 1.5, y: 1.5, width: 109, height: 77, rx: 10, fill: "currentColor", "fill-opacity": 0.06, stroke: "currentColor", "stroke-width": 3 });
+    svgEl(svg, "rect", { x: 3, y: 3, width: 52, height: 74, fill: "currentColor", "fill-opacity": 0.07 });
+    svgEl(svg, "rect", { x: 55, y: 3, width: 1.4, height: 74, fill: "currentColor", "fill-opacity": 0.25 });
+    for (const [k, w] of [[0, 30], [1, 24], [2, 34], [3, 20]] as [number, number][]) pill(svg, 62, 12 + k * 9, w, 3, 0.18);
+    const clip = svgEl(svg, "clipPath", { id: "lg-wg-clip" });
+    svgEl(clip, "rect", { x: 3, y: 3, width: 52, height: 74 });
+    const track = svgEl(svg, "g", { "clip-path": "url(#lg-wg-clip)" });
+    const cards = svgEl(track, "g", {});
+    for (const y of [7, 77]) {
+      svgEl(cards, "rect", { x: 7, y, width: 38, height: 66, rx: 9, fill: "currentColor", "fill-opacity": 0.14 });
+      for (const [k, w] of [[0, 22], [1, 16], [2, 26]] as [number, number][]) pill(cards, 13, y + 16 + k * 8, w, 3, 0.3);
+    }
+    if (move) svgEl(cards, "animateTransform", { attributeName: "transform", type: "translate", values: "0 0;0 0;0 -70;0 -70;0 0", keyTimes: "0;0.3;0.5;0.8;1", dur: "3.2s", repeatCount: "indefinite" });
+    // 점: 넘어간 카드 쪽 점이 짙어진다
+    for (const [i, y] of [[0, 34], [1, 40], [2, 46]] as [number, number][]) {
+      const dot = svgEl(svg, "circle", { cx: 50, cy: y, r: 1.6, fill: "currentColor", "fill-opacity": i === 0 ? 0.7 : 0.25 });
+      if (move && i < 2) animate(dot, "fill-opacity", i === 0 ? "0.7;0.25;0.7" : "0.25;0.7;0.25", "0;0.4;0.9", "discrete");
+    }
+    return;
+  }
   svgEl(svg, "rect", { x: 1.5, y: 1.5, width: 109, height: 77, rx: 10, fill: "currentColor", "fill-opacity": 0.06, stroke: "currentColor", "stroke-width": 3 });
   svgEl(svg, "rect", { x: 3, y: 3, width: 52, height: 74, fill: "currentColor", "fill-opacity": 0.07 });
   svgEl(svg, "rect", { x: 55, y: 3, width: 1.4, height: 74, fill: "currentColor", "fill-opacity": 0.25 });
@@ -114,8 +136,8 @@ export class GlassShelfSettingTab extends PluginSettingTab {
 
   getControlValue(key: string): unknown {
     if (key === "iosColors") return this.plugin.settings.toggleColor !== "accent";
-    // 좌우 패널 투명이 켜져 있으면 렌즈는 심플로 보인다: 그림 고르기에서도 심플을 고른 것으로 보여 준다
-    if (key === "tabAnim" && this.plugin.settings.tabAnim === "lens" && this.plugin.settings.sideAcrylic && Platform.isWin && !Platform.isMobile) return "none";
+    // 좌우 패널 투명이 켜져 있으면 렌즈·위젯은 심플로 보인다: 그림 고르기에서도 심플을 고른 것으로 보여 준다
+    if ((key === "tabAnimLeft" || key === "tabAnimRight") && ["lens", "widget"].includes(super.getControlValue(key) as string) && this.plugin.sideSeeThrough()) return "none";
     // 이 기기에 없는 선택지(다른 기기에서 고른 값이 동기화됨)는 기본값으로 보여 준다. 동작도 기본값으로 한다 (사용자 요청)
     const v = super.getControlValue(key);
     const opts = this.options.get(key);
@@ -131,13 +153,13 @@ export class GlassShelfSettingTab extends PluginSettingTab {
     if (key === "miniBar" && !value) document.querySelectorAll<HTMLElement>(".workspace-tabs.lg-mini").forEach((el) => pl.setMini(el, false));
     if (key === "webTint") pl.webReset(value === true);
     await pl.saveSettings();
+    if (key === "folderTint") pl.requestRefresh();
     if (key === "showPath") pl.reloadWebViews();
     if (key === "glassLevel") this.syncDemoDoc();
     if (key === "navCompact") pl.remeasureExplorers();
     if (key === "fileStripes") pl.requestFolderColors(true);
-    if (key === "sideAcrylic" && value === true) pl.noticeSimpleTabs();
     // 고른 값에 따라 하위 항목이 생기거나 사라진다
-    if (key === "tint" || key === "taskColor" || key === "folderColor" || key === "tabAnim" || key === "sideAcrylic") this.update();
+    if (key === "tint" || key === "taskColor" || key === "folderColor" || key === "tabAnimLeft" || key === "tabAnimRight" || key === "sideAcrylic") this.update();
   }
 
   // 그림으로 고르는 설정 줄: 선택지마다 미리 보기 그림 + 이름 + 동그라미(고르면 강조색 체크). 줄 이름·설명은 위에 그대로 두고
@@ -283,7 +305,7 @@ export class GlassShelfSettingTab extends PluginSettingTab {
     const EASE_SPRING = "cubic-bezier(0.3, 1.25, 0.5, 1)";
     const press = (rm: boolean) =>
       btn.animate(
-        rm ? [{ scale: "1" }, { scale: "1.08", offset: 0.4 }, { scale: "1" }] : [{ scale: "1", filter: "brightness(1)" }, { scale: "1.28", filter: "brightness(1.12)", offset: 0.45 }, { scale: "1", filter: "brightness(1)" }],
+        rm ? [{ scale: "1" }, { scale: "1.08", offset: 0.4 }, { scale: "1" }] : [{ scale: "1", filter: "brightness(1)" }, { scale: "1.2", filter: "brightness(1.12)", offset: 0.45 }, { scale: "1", filter: "brightness(1)" }],
         { duration: rm ? 260 : 500, easing: "ease-out" }
       );
     // 메뉴가 버튼 가운데에서 커지고 그리로 줄어든다(컴팩트 모드를 끈 기기). 기준점은 메뉴 왼쪽 위에서 버튼 가운데까지
@@ -360,8 +382,12 @@ export class GlassShelfSettingTab extends PluginSettingTab {
 
   getSettingDefinitions(): SettingDefinitionItem[] {
     const st = this.plugin.settings;
-    const toggle = (key: Key, name: string, desc: string, visible = true): SettingDefinition => ({ name, desc, visible, control: { type: "toggle", key } });
-    const dropdown = (key: Key, name: string, desc: string | undefined, options: Record<string, string>, visible = true): SettingDefinition => {
+    const toggle = (key: Key, name: string, desc: string, visible: boolean | (() => boolean) = true): SettingDefinition => ({ name, desc, visible, control: { type: "toggle", key } });
+    // 두 패널 다 위젯인지 (탭 줄 넓게는 위젯에 쓰이지 않는다)
+    const allWidget = () => this.plugin.tabAnimOf("left") === "widget" && this.plugin.tabAnimOf("right") === "widget";
+    // 탭 알약(렌즈·심플)을 쓰는 패널이 있는지 (탭 표시 방법은 목록·위젯에 쓰이지 않는다, 사용자 요청)
+    const pillTabs = () => (["left", "right"] as const).some((side) => ["lens", "none"].includes(this.plugin.tabAnimOf(side)));
+    const dropdown = (key: Key, name: string, desc: string | undefined, options: Record<string, string>, visible: boolean | (() => boolean) = true): SettingDefinition => {
       this.options.set(key, options);
       return { name, desc, visible, control: { type: "dropdown", key, options } };
     };
@@ -413,7 +439,7 @@ export class GlassShelfSettingTab extends PluginSettingTab {
             }
           ),
           toggle("popupOpaque", tr("불투명한 팝업", "Opaque popups"), tr("대화상자, 명령 팔레트, 링크 미리보기, 알림, 툴팁 같은 팝업의 배경입니다. 끄면 메뉴처럼 뒤가 살짝 비치고, 켜면 불투명하게 채웁니다.", "Background of popups such as dialogs, the command palette, link previews, notices and tooltips. Off: slightly see-through like menus. On: filled opaque.")),
-          toggle("sideAcrylic", tr("좌우 패널 투명", "See-through side panels"), tr("좌우 패널 뒤로 바탕화면과 다른 창이 흐리게 비칩니다. Windows 11 22H2 이상에서 동작하고, Windows 설정의 투명 효과가 켜져 있어야 합니다. 켜면 탭 전환 효과는 렌즈 대신 심플로 보입니다. (Windows)", "Your desktop and other windows show through the left and right panels, blurred. Works on Windows 11 22H2 or later with transparency effects turned on in Windows settings. When on, the tab switch effect is shown as Simple instead of Lens. (Windows)"), Platform.isWin && !Platform.isMobile),
+          toggle("sideAcrylic", tr("좌우 패널 투명", "See-through side panels"), tr("좌우 패널 뒤로 바탕화면과 다른 창이 흐리게 비칩니다. Windows 11 22H2 이상에서 동작하고, Windows 설정의 투명 효과가 켜져 있어야 합니다. 켜면 탭 전환 효과는 렌즈·위젯 대신 심플로 보입니다. (Windows)", "Your desktop and other windows show through the left and right panels, blurred. Works on Windows 11 22H2 or later with transparency effects turned on in Windows settings. When on, the tab switch effect is shown as Simple instead of Lens or Widget. (Windows)"), Platform.isWin && !Platform.isMobile),
           toggle("refraction", tr("굴절", "Refraction"), tr("유리 가장자리에서 뒤 배경이 렌즈처럼 휘어 보입니다. 화면이 느려지면 꺼 주세요. iOS와 iPadOS에서는 지원되지 않습니다.", "Bends the background at the glass edges like a lens. Turn off if the app feels slow. Not supported on iOS and iPadOS.")),
 (() => {
             const opts = { off: tr("끔", "Off"), pc: tr("데스크톱만", "Desktop only"), pcTablet: tr("데스크톱·태블릿", "Desktop and tablet") };
@@ -451,6 +477,7 @@ export class GlassShelfSettingTab extends PluginSettingTab {
           },
           toggle("miniBar", tr("스크롤 시 탭 줄 축소", "Collapse tab bar on scroll"), tr("편집창을 아래로 스크롤하면 탭 줄을 접고 현재 문서 제목만 작게 표시합니다. 위로 스크롤하거나 제목을 누르면 다시 펼칩니다. (데스크톱, 태블릿)", "Scrolling down in the editor collapses the tab bar to a small title of the current note. Scroll up or click the title to expand it again. (Desktop, tablet)"), !Platform.isPhone),
           toggle("webTint", tr("몰입형 웹 보기", "Immersive web view"), tr("웹 뷰어에서 페이지가 탭 줄 뒤로 지나가게 하고, 탭 줄과 버튼을 페이지의 대표 색으로 칠합니다. (데스크톱, 태블릿)", "In the web viewer, lets the page scroll behind the tab bar and colors the tab bar and its buttons with the page's theme color. (Desktop, tablet)"), !Platform.isPhone),
+          toggle("folderTint", tr("폴더 색 탭 줄", "Folder-colored tab bar"), tr("편집창 탭 줄을 지금 문서가 든 폴더의 색으로 칠합니다. 사이드바에 Notebook Navigator가 보이면 그 플러그인에서 정한 폴더 배경색을 따릅니다. (데스크톱, 태블릿)", "Colors the editor tab bar with the color of the folder the current note is in. When Notebook Navigator is shown in a sidebar, follows the folder background colors set there. (Desktop, tablet)"), !Platform.isPhone),
           toggle("headingRule", tr("제목 아래 가로줄", "Line under headings"), tr("제목(H1~H6) 아래에 얇은 가로줄을 긋습니다. 라이트 모드에서는 검은색, 다크 모드에서는 흰색입니다.", "Draws a thin line under headings (H1–H6). Black in light mode, white in dark mode.")),
         ],
       },
@@ -458,45 +485,76 @@ export class GlassShelfSettingTab extends PluginSettingTab {
         type: "group",
         heading: tr("사이드바 탭", "Sidebar tabs"),
         items: [
-          (() => {
+          ...(() => {
             // 컴팩트 모드를 켠 기기에서도 설정 그림은 움직인다 (사용자 요청: 효과를 보고 고르는 그림이다)
             const move = true;
+            const see = this.plugin.sideSeeThrough();
             const anims: { value: string; label: string; draw: (svg: Element) => void }[] = [
-              // 좌우 패널 투명이 켜져 있으면 렌즈는 심플로 보이므로 고를 수 없게 뺀다 (사용자 요청)
-              ...(st.sideAcrylic && Platform.isWin && !Platform.isMobile ? [] : [{ value: "lens", label: tr("렌즈", "Lens"), draw: (svg: Element) => drawTabAnim(svg, "lens", move) }]),
+              // 좌우 패널 투명이 켜져 있으면 렌즈·위젯은 심플로 보이므로 고를 수 없게 뺀다 (사용자 요청)
+              ...(see ? [] : [{ value: "lens", label: tr("렌즈", "Lens"), draw: (svg: Element) => drawTabAnim(svg, "lens", move) }]),
               { value: "none", label: tr("심플", "Simple"), draw: (svg) => drawTabAnim(svg, "none", move) },
               ...(Platform.isPhone ? [] : [{ value: "list", label: tr("목록", "List"), draw: (svg: Element) => drawTabAnim(svg, "list", move) }]),
+              ...(Platform.isPhone || see ? [] : [{ value: "widget", label: tr("위젯", "Widget"), draw: (svg: Element) => drawTabAnim(svg, "widget", move) }]),
             ];
-            // 이 기기에 없는 선택지(다른 기기에서 고른 목록)는 기본값으로 보여 준다 (getControlValue)
-            this.options.set("tabAnim", Object.fromEntries(anims.map((a) => [a.value, a.label])));
-            return {
-              name: tr("탭 전환 효과", "Tab switch effect"),
-              desc: tr("렌즈: 선택 표시가 렌즈처럼 미끄러지며 옮겨 갑니다. 심플: 효과 없이 선택한 탭을 강조색으로 표시합니다. 목록: 탭을 버튼 줄 아래에 한 줄에 하나씩 늘어놓고, 선택한 탭을 강조색으로 표시합니다. 좌우 패널 투명이 켜져 있으면 렌즈 대신 심플로 보입니다. (목록은 데스크톱, 태블릿)", "Lens: the selection slides over like a lens. Simple: no effect; the selected tab is shown in the accent color. List: tabs are listed one per row below the button row, and the selected tab is shown in the accent color. With transparent side panels on, Simple is shown instead of Lens. (List: desktop, tablet)"),
-              render: (s: Setting) => this.pickRow(fresh(s), "tabAnim", anims),
+            // 이 기기에 없는 선택지(다른 기기에서 고른 목록·위젯)는 기본값으로 보여 준다 (getControlValue)
+            const opts = Object.fromEntries(anims.map((a) => [a.value, a.label]));
+            this.options.set("tabAnimLeft", opts);
+            this.options.set("tabAnimRight", opts);
+            // 설명은 고른 효과의 것만 보여 준다 (사용자 요청: 한꺼번에 적어 두면 읽기 어렵다). 고르면 설정 화면을 다시 그려 바뀐다
+            const descs: Record<string, string> = {
+              lens: tr("선택 표시가 렌즈처럼 미끄러지며 옮겨 갑니다.", "The selection slides over like a lens."),
+              none: tr("효과 없이 선택한 탭을 강조색으로 표시합니다.", "No effect; the selected tab is shown in the accent color."),
+              list: tr("탭을 버튼 줄 아래에 한 줄에 하나씩 늘어놓고, 선택한 탭을 강조색으로 표시합니다. (데스크톱, 태블릿)", "Tabs are listed one per row below the button row, and the selected tab is shown in the accent color. (Desktop, tablet)"),
+              widget: tr(
+                "탭 묶음마다 둥근 카드가 되고, 카드 옆 점 표시로 탭을 넘깁니다. 탭을 바꾸는 방법은 세 가지입니다: 점 표시에 마우스를 가져가면 나타나는 위아래 화살표 누르기, 점 표시를 눌러 펼친 탭 줄에서 탭 고르기, 점 표시에 마우스를 올리고 휠 돌리기. (데스크톱)",
+                "Each tab group becomes a rounded card, with page dots beside it. There are three ways to switch tabs: click the up/down arrows that appear when you hover near the dots, click the dots and pick a tab from the tab bar that opens, or hover over the dots and scroll the wheel. (Desktop)"
+              ),
             };
+            const descOf = (key: "tabAnimLeft" | "tabAnimRight") => {
+              const raw = st[key];
+              // 고른 렌즈·위젯이 좌우 패널 투명 때문에 심플로 보이는 중이면 그 까닭도 적는다
+              const note = see && (raw === "lens" || raw === "widget") ? tr(" 좌우 패널 투명이 켜져 있어 렌즈·위젯 대신 심플로 보입니다.", " See-through side panels are on, so Simple is shown instead of Lens or Widget.") : "";
+              return (descs[this.getControlValue(key) as string] || "") + note;
+            };
+            // 왼쪽·오른쪽 패널을 따로 고른다 (사용자 요청)
+            return [
+              { name: tr("왼쪽 패널 탭 전환 효과", "Left panel tab switch effect"), desc: descOf("tabAnimLeft"), render: (s: Setting) => this.pickRow(fresh(s), "tabAnimLeft", anims) },
+              { name: tr("오른쪽 패널 탭 전환 효과", "Right panel tab switch effect"), desc: descOf("tabAnimRight"), render: (s: Setting) => this.pickRow(fresh(s), "tabAnimRight", anims) },
+            ];
           })(),
-          // 목록을 고르면 바로 밑에 (하위 항목 표시 없이, 사용자 요청)
-          {
-            name: tr("목록을 쓸 패널", "Panels using the list"),
-            desc: tr("목록 방식을 쓸 패널입니다. 나머지 패널은 렌즈 효과를 씁니다. (데스크톱, 태블릿)", "Panels that use the list. Other panels use the lens effect. (Desktop, tablet)"),
-            visible: () => st.tabAnim === "list" && !Platform.isPhone,
-            render: (s) => {
-              fresh(s).addDropdown((d) =>
-                d
-                  .addOptions({ left: tr("왼쪽 패널만", "Left panel only"), right: tr("오른쪽 패널만", "Right panel only"), both: tr("양쪽 패널 다", "Both panels") })
-                  .setValue(st.tabListSides || "both")
-                  .onChange((v) => void this.setControlValue("tabListSides", v))
-              );
-            },
-          },
         ],
       },
       {
         type: "group",
         // 탭 전환 효과와 나누기만 한다 (사용자 요청: 묶음 이름은 두지 않는다)
         items: [
-          toggle("tabWide", tr("탭 줄 넓게", "Wide tab bar"), tr("사이드바 탭을 사이드바 좌우 끝까지 넓히고, 보기의 버튼들을 펼쳐서 보여 줍니다. 맨 위 탭 묶음은 버튼 줄 아래로 한 줄 내려 배치합니다. (데스크톱, 태블릿)", "Stretches the sidebar tabs across the full sidebar width and shows the view's buttons expanded. The top tab group moves one row down, below the button row. (Desktop, tablet)"), !Platform.isMobile),
-          toggle("tabNames", tr("탭 이름 표시", "Show tab names"), tr("사이드바 탭 아이콘 옆에 이름을 표시합니다. 탭이 하나뿐인 묶음은 이 설정과 관계없이 이름을 표시합니다. (데스크톱, 태블릿)", "Shows names next to sidebar tab icons. Groups with a single tab always show the name. (Desktop, tablet)"), !Platform.isMobile),
+          // 위젯은 탭 줄을 숨기고 늘 넓게 펼쳐 두 패널 다 위젯이면 뺀다 (사용자 요청)
+          toggle("tabWide", tr("탭 줄 넓게", "Wide tab bar"), tr("사이드바 탭을 사이드바 좌우 끝까지 넓히고, 보기의 버튼들을 펼쳐서 보여 줍니다. 맨 위 탭 묶음은 버튼 줄 아래로 한 줄 내려 배치합니다. (데스크톱)", "Stretches the sidebar tabs across the full sidebar width and shows the view's buttons expanded. The top tab group moves one row down, below the button row. (Desktop)"), () => !Platform.isMobile && !allWidget()),
+          // 탭 표시 방법 (사용자 요청: 예전 "탭 이름 표시" 켜고 끄기). 데스크톱·태블릿. 렌즈·심플 패널이 없으면 뺀다
+          dropdown(
+            "tabLabel",
+            tr("탭 표시 방법", "Tab labels"),
+            tr("사이드바 탭에 기호와 이름 중 무엇을 보일지 고릅니다. 탭이 하나뿐인 묶음은 이 설정과 관계없이 이름을 표시합니다. (데스크톱, 태블릿)", "Choose whether sidebar tabs show icons, names, or both. Groups with a single tab always show the name. (Desktop, tablet)"),
+            { icon: tr("기호만", "Icons only"), both: tr("이름과 기호", "Icons and names"), name: tr("이름만", "Names only") },
+            () => !Platform.isPhone && pillTabs()
+          ),
+          // 태블릿 서랍 아래 칸 (체험, 사용자 요청: 끌어 놓기 대신 설정에서 고른다, drawer-split.ts). 서랍에 있는 보기 중에서 고른다
+          ...(["left", "right"] as const).map((side) => ({
+            name: side === "left" ? tr("왼쪽 서랍 아래 칸", "Left drawer lower pane") : tr("오른쪽 서랍 아래 칸", "Right drawer lower pane"),
+            desc: tr("서랍을 위아래로 나눠 아래 칸에 함께 볼 보기를 고릅니다. 위 칸은 서랍에서 고른 보기이고, 아래 칸 보기를 위에서 고르면 그동안은 나누지 않습니다. (태블릿)", "Splits the drawer and shows the chosen view in the lower pane. The upper pane is the view selected in the drawer; while the lower view is selected above, the drawer is not split. (Tablet)"),
+            visible: () => Platform.isTablet,
+            render: (s: Setting) => {
+              const drawer = side === "left" ? this.app.workspace.leftSplit : this.app.workspace.rightSplit;
+              const leaves = ((drawer as unknown as { children?: WorkspaceLeaf[] }).children || []).filter((l) => l.view);
+              fresh(s).addDropdown((dd) => {
+                dd.addOption("", tr("나누지 않기", "No split"));
+                for (const l of leaves) dd.addOption(l.view.getViewType(), l.getDisplayText());
+                dd.setValue(this.plugin.settings.drawerBottom[side] || "").onChange((v) => {
+                  if (drawer) this.plugin.drawerSplitSet(drawer, side, v);
+                });
+              });
+            },
+          })),
         ],
       },
       {

@@ -182,6 +182,9 @@ export const eventsMenusMethods = {
               this.tellMenus(n, "click");
             }
             if (!Platform.isPhone) this.setupMenu(n, lastPress);
+            else if (n.matches(".lg-row-menu:not(.mod-sheet)")) this.phoneRowMenu(n, lastPress);
+            else if (n.matches(".lg-row-submenu:not(.mod-sheet)")) this.phoneRowSubmenu(n);
+            else if (n.matches('[role="menu"]:not(.mod-sheet)')) this.phonePop(n);
           }
           // 링크 미리보기: 마우스를 올린 링크를 가리키는 팝오버 (사용자 요청). 휴대폰은 길게 눌러 여는 시트라 뺀다
           else if (isEl(n) && n.matches(".popover.hover-popover") && !Platform.isPhone) {
@@ -201,7 +204,7 @@ export const eventsMenusMethods = {
             });
           }
         }
-        for (const n of r.removedNodes) if (isMenu(n) && !Platform.isPhone) this.closeMenu(n, doc);
+        for (const n of r.removedNodes) if (isMenu(n) && (!Platform.isPhone || n.lgReady)) this.closeMenu(n, doc);
       }
       // 메뉴가 열려 있는지 (테마: 그동안 창 끌기 영역을 끈다. :has() 대신)
       doc.body.classList.toggle("lg-menu-open", !!doc.querySelector("body > .menu:not(.lg-menu-ghost)"));

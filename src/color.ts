@@ -49,8 +49,71 @@ export const colorLightness = function (c: string, doc: Document): number | null
   }
 };
 
+// sRGB(0~255) 의 상대 휘도(WCAG)
+const luminance = (c: number[]): number => {
+  const lin = (v: number) => ((v /= 255) <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+};
+
+// 두 색의 대비(WCAG, 1~21)
+export const contrastRatio = function (a: number[], b: number[]): number {
+  const la = luminance(a);
+  const lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+};
+
+// 기호 색 fg 가 바탕 bg 와 대비 min 에 못 미치면 색상·채도(OKLab a·b)는 두고 명도(L)만 바탕에서 멀어지는 쪽으로 옮긴 색.
+// 바탕이 밝으면 진하게, 어두우면 밝게. 이미 충분하면 null
+export const contrastFix = function (fg: number[], bg: number[], min: number): string | null {
+  if (contrastRatio(fg, bg) >= min) return null;
+  const lin = (v: number) => ((v /= 255) <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  const enc = (v: number) => Math.round(255 * Math.min(1, Math.max(0, v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)));
+  const [R, G, B] = fg.map(lin);
+  const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
+  const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+  const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+  const L0 = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
+  const a = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+  const b = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  const toRgb = (L: number) => {
+    const l2 = Math.pow(L + 0.3963377774 * a + 0.2158037573 * b, 3);
+    const m2 = Math.pow(L - 0.1055613458 * a - 0.0638541728 * b, 3);
+    const s2 = Math.pow(L - 0.0894841775 * a - 1.291485548 * b, 3);
+    return [
+      enc(4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2),
+      enc(-1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2),
+      enc(-0.0041960863 * l2 - 0.7034186147 * m2 + 1.707614701 * s2),
+    ];
+  };
+  // 바탕 휘도가 가운데(대비가 검정·흰색과 같아지는 0.179)보다 밝으면 어둡게
+  const dir = luminance(bg) > 0.179 ? -1 : 1;
+  let out = fg;
+  for (let L = L0; L >= 0 && L <= 1; L += dir * 0.01) {
+    out = toRgb(L);
+    if (contrastRatio(out, bg) >= min) break;
+  }
+  return `rgb(${out[0]}, ${out[1]}, ${out[2]})`;
+};
+
+// 소프트 라이트 섞기(CSS mix-blend-mode: soft-light 와 같은 식, sRGB 0~255): 위 색 src 를 아래 색 dst 에 섞은 색
+export const softLight = function (src: number[], dst: number[]): string {
+  const ch = (s: number, d: number) => {
+    s /= 255;
+    d /= 255;
+    const D = d <= 0.25 ? ((16 * d - 12) * d + 4) * d : Math.sqrt(d);
+    const v = s <= 0.5 ? d - (1 - 2 * s) * d * (1 - d) : d + (2 * s - 1) * (D - d);
+    return Math.round(v * 255);
+  };
+  return `rgb(${ch(src[0], dst[0])}, ${ch(src[1], dst[1])}, ${ch(src[2], dst[2])})`;
+};
+
 // CSS 색 값(var() 포함)을 [r, g, b] 로 푼다
 export const resolveRgb = function (doc: Document, value: string): [number, number, number] | null {
+  // #rrggbb 는 바로 푼다: 요소로 읽으면 밀린 스타일 계산을 그 자리에서 치른다
+  const h = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(value.trim());
+  if (h) return [parseInt(h[1], 16), parseInt(h[2], 16), parseInt(h[3], 16)];
+  const flat = /^rgb\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)$/.exec(value.trim()); // 플러그인이 섞어 만든 색 (softLight)
+  if (flat) return [+flat[1], +flat[2], +flat[3]];
   const el = newEl(doc, "div");
   el.style.color = value;
   el.hide();

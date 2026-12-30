@@ -1,6 +1,6 @@
 import { Platform } from "obsidian";
 import { isEl } from "./util";
-import { PRESS_POP, PRESS_ABORT_RATE, HOLD_RETURN_MS, HOLD_EASE_SPAN, RIPPLE_HOLD, PRESS_SLOP, EASE, PANEL_TOGGLES, MENU_RIPPLE_FROM, TAB_RIPPLE_K, PRESS_RIPPLE, PRESS_PILL, PRESS_SCALE } from "./constants";
+import { PRESS_POP, PRESS_ABORT_RATE, HOLD_EASE_SPAN, PRESS_SLOP, EASE, PANEL_TOGGLES, MENU_RIPPLE_FROM, TAB_RIPPLE_K, PRESS_RIPPLE, PRESS_PILL, PRESS_SCALE } from "./constants";
 import type { GlassShelfPlugin } from "./host";
 
 export const eventsPressMethods = {
@@ -29,7 +29,7 @@ export const eventsPressMethods = {
         // 칸반 목록 추가 창의 버튼(목록 추가·취소): 다른 알약처럼 커지며 하얘졌다 돌아온다 (사용자 요청)
         const laneBtn = (e.target as HTMLElement).closest<HTMLElement>(".kanban-plugin__lane-input-actions button");
         if (laneBtn) return this.pressPill(laneBtn);
-        if (Platform.isMobile && this.pressMobile(e.target)) return;
+        if (Platform.isMobile && this.pressMobile(e.target, e)) return;
         // 앱 안 설정·커뮤니티 창의 닫기(X): 유리를 ::after 가 아니라 요소 자체에 그려(테마), 요소를 통째로 단독 버튼과 같은 값으로 키우고 하얗게 한다
         const modalX = (e.target as HTMLElement).closest<HTMLElement>("body:not(.is-popout-modal) .modal:is(.mod-settings, .mod-community-modal) > :is(.modal-close-button, .modal-header-button)");
         if (modalX) return this.pressPopSelf(modalX);
@@ -62,7 +62,7 @@ export const eventsPressMethods = {
         else if (this.tabPlain()) {
           const tab = (e.target as HTMLElement).closest<HTMLElement>(":is(.mod-left-split, .mod-right-split) .workspace-tab-header-container .workspace-tab-header");
           // 목록 방식 패널의 탭은 흰 빛이 없다: 알약이 목록 전체라 패널 투명(심플로 보임)에서 목록만 한 흰 알약이 퍼졌다 (사용자 지적)
-          if (tab && !tab.closest(".lg-tab-list")) {
+          if (tab && !tab.closest(".lg-tab-list") && this.tabPlain(tab)) {
             // 누르는 순간 이미 탭 버튼 크기만큼 퍼져 있다 (사용자 요청, 메뉴처럼). 다 퍼진 크기는 알약 높이 × TAB_RIPPLE_K
             const pill = tab.closest<HTMLElement>(PRESS_PILL);
             const d = (pill ? pill.offsetHeight : tab.offsetHeight) * TAB_RIPPLE_K;
@@ -71,45 +71,23 @@ export const eventsPressMethods = {
           }
         }
       };
-    // 누르고 있는 동안 누름 효과를 가장 커지고 하얀 자리에서 멈춰 두고, 뗄 때 이어서 돌아오게 한다 (사용자 요청: 버튼은 떼야 동작하는데
-    // 효과는 누르는 순간 혼자 끝났다). 누름 효과(커졌다 하얘지는 것, 0.34~0.46 구간이 가장 큰 자리)와 그동안 호버 유리를 옅게 하는 것(0.2~0.55)을
-    // 키프레임으로 알아보고, 진행이 0.4 를 지나면 멈춘다. 떼거나 취소되면(스크롤 시작 등) 다시 돌린다. 놓친 떼기에 대비해 5초 뒤에는 저절로 푼다
-    let holding = false;
-    let held: Animation[] = [];
+    // 꾹 누름 (사용자 요청: 누르면 커지고 떼기 전까지 그대로, 버튼은 떼야 동작하는데 효과는 누르는 순간 혼자 끝났다).
+    // 누름 효과를 만드는 곳이 효과를 만들 때 알린다(press.ts holdable → pressHoldItems). 누름 효과는 커지기·돌아오기 두 단계로 나뉘어(pressSplit)
+    // 커지기는 스스로 가장 큰 모습에 머물고, 떼면 여기서 돌아오기를 돌린다. 메뉴 흰 빛만 가장 밝은 자리에서 멈췄다(holdScan) 떼면 이어 돈다.
+    // 놓친 떼기에 대비해 5초 뒤에는 저절로 푼다
+    this.pressHolding = false;
+    this.pressHoldItems = [];
     let slowed: Animation[] = [];
     let heldPlay: Animation[] = [];
     let holdRaf = 0;
     let holdTimer = 0;
-    // 이번 누름 전부터 돌아가던 효과(앞 누름의 줄어드는 부분)는 멈추지 않는다.
-    // 예전엔 앞 효과가 가장 큰 자리를 지났다고 보고 그 자리로 되돌려 멈춰, 효과가 끝나기 전에 다시 누르면 커지는 과정 없이 뚝 커졌다 (사용자 지적, 모바일).
-    // 시작 시각으로 가르면 안 된다: 가장 큰 자리 앞에서 재생 속도를 늦추면 시작 시각이 앞당겨져 이번 효과도 앞 효과로 보였다 (측정)
-    let before = new WeakSet<Animation>();
-    // 꾹 누름 멈춤 구간: 누름 효과(0.34~0.46)와 호버 유리 옅게(0.2~0.55)는 키프레임으로, 그 밖의 효과는 id(lg-hold-<진행도>)로 알아본다
-    const holdSpan = (a: Animation): [number, number] | null => {
-      if (a.id.startsWith("lg-hold-")) {
-        const v = Number(a.id.slice(8));
-        return Number.isFinite(v) ? [v, v] : null;
-      }
-      return hasOffsets(a, 0.34, 0.46) ? [0.34, 0.46] : hasOffsets(a, 0.2, 0.55) ? [0.2, 0.55] : null;
-    };
-    const heldPeak = new WeakMap<Animation, number>();
-    const hasOffsets = (a: Animation, x: number, y: number) => {
-      const ef = a.effect as KeyframeEffect | null;
-      const k = ef && typeof ef.getKeyframes === "function" ? ef.getKeyframes() : [];
-      return k.some((f) => Math.abs((f.offset ?? -1) - x) < 0.001) && k.some((f) => Math.abs((f.offset ?? -1) - y) < 0.001);
-    };
     const holdScan = () => {
-      if (!holding) return;
-      for (const a of doc.getAnimations()) {
-        if (a.playState !== "running" || held.includes(a) || heldPlay.includes(a)) continue;
-        if (before.has(a)) continue;
-        // 가장 큰 자리(키프레임 구간)는 진행도(곡선을 거친 값) 기준이다. 시간 기준으로 멈추면 곡선 때문에 이미 그 자리를 지나 조금 줄어든 채 멈췄고,
-        // 뗄 때 가장 큰 모습부터 다시 줄어들어 '살짝 커졌다 줄어드는' 단계가 생겼다 (사용자 지적, 측정: 알약 폭 74.8 → 72.9 에서 멈춤)
-        // 메뉴 흰 빛: 가장 밝은 채로 다 나타난 자리(RIPPLE_HOLD)에서 멈추고, 떼면 남은 흐려짐을 이어 돈다 (사용자 요청)
-        const tgt = (a.effect as KeyframeEffect | null)?.target;
-        const menuRip = !!tgt && !!tgt.parentElement?.classList.contains("lg-ripple-menu");
-        const span = menuRip ? [RIPPLE_HOLD, RIPPLE_HOLD] : holdSpan(a);
-        if (!span || !a.effect) continue;
+      if (!this.pressHolding) return;
+      for (const { a, span, resume } of this.pressHoldItems) {
+        if (!resume || a.playState !== "running" || heldPlay.includes(a)) continue;
+        // 메뉴 흰 빛: 가장 밝은 채로 다 나타난 자리(RIPPLE_HOLD)에서 멈추고, 떼면 남은 흐려짐을 이어 돈다 (사용자 요청).
+        // 자리는 진행도(곡선을 거친 값) 기준이다(시간 기준이면 곡선 때문에 이미 그 자리를 지나 멈췄다)
+        if (!a.effect) continue;
         const prog = () => Number(a.effect.getComputedTiming().progress) || 0;
         const p = prog();
         // 가장 큰 자리에 가까워지면 재생 속도를 차츰 늦춰 부드럽게 멈춘다 (사용자 요청: 최대치에서 뚝 멈췄다). 짧은 클릭은 이 구간 전에 떼어 그대로다
@@ -131,37 +109,29 @@ export const eventsPressMethods = {
           else hi = mid;
         }
         a.currentTime = hi;
-        heldPeak.set(a, span[0]);
-        (menuRip ? heldPlay : held).push(a);
+        heldPlay.push(a);
       }
       holdRaf = win.requestAnimationFrame(holdScan);
     };
     const holdRelease = () => {
-      holding = false;
+      this.pressHolding = false;
       win.cancelAnimationFrame(holdRaf);
       win.clearTimeout(holdTimer);
-      // 꾹 눌렀다 뗄 때는 남은 효과(가장 큰 자리를 지나 관성처럼 줄어드는 부분)를 이어 돌리지 않고, 멈춘 모습에서 원래대로 곧장 돌아오게 한다
-      // (사용자 요청: 짧은 클릭의 관성은 그대로, 꾹 눌렀을 때만 뺀다)
-      for (const a of held) {
-        try {
-          const ef = a.effect as KeyframeEffect | null;
-          const target = ef && ef.target;
-          if (!ef || !target || !target.isConnected) {
-            a.cancel();
-            continue;
-          }
-          const kf = ef.getKeyframes();
-          const at = heldPeak.get(a) ?? 0.34;
-          const peak = kf.find((f) => Math.abs((f.offset ?? -1) - at) < 0.001);
-          const from: Keyframe = {};
-          if (peak) for (const [k, v] of Object.entries(peak)) if (!["offset", "computedOffset", "easing", "composite"].includes(k)) from[k] = v;
-          a.cancel();
-          target.animate([{ ...from, offset: 0 }], { duration: HOLD_RETURN_MS, easing: EASE.press, pseudoElement: ef.pseudoElement || undefined });
-        } catch {
-          // 이미 떨어진 요소의 애니메이션
-        }
+      // 두 단계 누름: 커지기가 끝났으면(꾹 누름) 바로, 아직이면(짧은 클릭) 커지기가 끝나자마자 돌아오기를 돌린다
+      for (const it of this.pressHoldItems || []) {
+        const out = it.out;
+        if (!out) continue;
+        const grow = it.a;
+        const back = (stay: number) => {
+          // 스크롤로 보고 되감은 것(모바일, 거꾸로 재생)은 돌아오기가 없다
+          if (!out.target.isConnected || grow.playState === "idle" || grow.playbackRate < 0) return;
+          // 머무는 동안(delay)도 첫 장면(가장 큰 모습)을 그린다(fill backwards). 그린 뒤에 커지기의 머무름을 지운다 (사이에 원래 모습이 한 번 보이지 않게)
+          out.target.animate(out.frames, { duration: out.dur, delay: stay, easing: EASE.press, fill: "backwards", pseudoElement: out.pseudo });
+          win.requestAnimationFrame(() => grow.cancel());
+        };
+        if (grow.playState === "finished") back(0);
+        else grow.addEventListener("finish", () => back(out.stay), { once: true });
       }
-      held = [];
       for (const a of heldPlay) {
         try {
           a.updatePlaybackRate(1);
@@ -180,12 +150,12 @@ export const eventsPressMethods = {
         }
       }
       slowed = [];
+      this.pressHoldItems = [];
     };
     this.registerDomEvent(doc, "pointerdown", (e) => {
       if (e.button !== 0) return;
       holdRelease();
-      holding = true;
-      before = new WeakSet(doc.getAnimations());
+      this.pressHolding = true;
       holdRaf = win.requestAnimationFrame(holdScan);
       holdTimer = win.setTimeout(holdRelease, 5000);
     }, { capture: true });
@@ -203,13 +173,13 @@ export const eventsPressMethods = {
     // 메뉴 빛이 있는 동안은 취소로 놓지 않고 터치 이벤트로 따라가다 손을 뗄 때 놓는다 (사용자 요청: 모바일에서도 누른 채 옮기기)
     if (Platform.isMobile) {
       this.registerDomEvent(doc, "touchmove", (e: TouchEvent) => {
-        if (holding && e.touches[0]) followMenu(e.touches[0].clientX, e.touches[0].clientY);
+        if (this.pressHolding && e.touches[0]) followMenu(e.touches[0].clientX, e.touches[0].clientY);
       }, { capture: true, passive: true });
       this.registerDomEvent(doc, "touchend", holdRelease, { capture: true, passive: true });
       this.registerDomEvent(doc, "touchcancel", holdRelease, { capture: true, passive: true });
     }
     this.registerDomEvent(doc, "pointermove", (e: PointerEvent) => {
-      if (!holding) return;
+      if (!this.pressHolding) return;
       followMenu(e.clientX, e.clientY);
     }, { capture: true, passive: true });
     this.registerDomEvent(doc, "pointerup", holdRelease, { capture: true });

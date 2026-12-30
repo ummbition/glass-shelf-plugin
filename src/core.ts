@@ -1,11 +1,11 @@
 import type { WorkspaceLeaf } from "obsidian";
-import { Component, ItemView, Notice, Platform, getIcon } from "obsidian";
-import { WEB_MINI_POLL_MS } from "./web-page";
-import { INJECTED, strs, THEME_NAME, tr } from "./util";
-import { DEFAULTS, OLD_DEVICE_KEYS, OBSIDIAN_PURPLE, migrateGlassLevel } from "./settings";
+import { Component, ItemView, Platform, getIcon } from "obsidian";
+import { INJECTED, els, strs, THEME_NAME } from "./util";
+import { DEFAULTS, OLD_DEVICE_KEYS, OBSIDIAN_PURPLE, migrateGlassLevel, migrateTabAnim, migrateTabLabel } from "./settings";
 import type { RawSettings } from "./settings";
-import { MINI_HOLD, LIFT_KEEP_LIGHT, LIFT_BLACK, LIFT_KEEP_DARK, LIFT_WHITE, HOST_DOM } from "./constants";
+import { MINI_HOLD, LIFT_KEEP_LIGHT, LIFT_BLACK, LIFT_KEEP_DARK, LIFT_WHITE, HOST_DOM, PANEL_ANIM_MS } from "./constants";
 import { REFRACT_TARGETS, REFRACT_TARGETS_MOBILE, Refractor } from "./refract";
+import { colorLightness, resolveRgb } from "./color";
 import { GlassShelfSettingTab } from "./settings-tab";
 import type { GlassShelfPlugin } from "./host";
 
@@ -51,13 +51,17 @@ export const coreMethods = {
 
   // 테마가 켜졌을 때의 준비 (예전 onload 의 본문)
   async startCore(this: GlassShelfPlugin) {
+    this.coreStartAt = window.performance.now();
     // 공유 설정: 플러그인 폴더의 data.json (동기화되어 모든 기기가 같이 쓴다)
     const raw = ((await this.loadData()) || {}) as RawSettings;
     migrateGlassLevel(raw);
+    migrateTabAnim(raw);
+    migrateTabLabel(raw);
     delete raw.frost; // 예전 0~100 값은 버린다
     delete raw.hoverSize; // 예전 0~10 단계 값은 버린다
     delete raw.activeTabColor; // 없어진 선택 탭 색 설정은 버린다
     delete raw.activeTabColorCustom;
+    delete raw.widgetDecor; // 없앤 위젯 꾸미기 설정은 버린다
     this.shared = Object.assign({}, DEFAULTS, raw);
     this.settings = this.shared;
     try {
@@ -89,7 +93,8 @@ export const coreMethods = {
       if (d && d !== document) this.attachDoc(d);
     });
     this.applySettings();
-    // 리본 여닫기 애니메이션: 왼쪽 패널이 실제로 열리고 닫힐 때만 잠깐 켠다 (CSS: body.lg-rib-anim). 모바일은 리본이 서랍 안이라 없다
+    // 리본 여닫기 애니메이션: 왼쪽 패널이 실제로 열리고 닫힐 때만 리본에 잠깐 켠다 (CSS: .workspace-ribbon.lg-rib-anim). 모바일은 리본이 서랍 안이라 없다.
+    // body 에 켜면 패널을 여닫는 첫 프레임에 화면 전체 스타일을 다시 계산하고, 다시 시작하려고 매번 배치를 강제로 재 패널 움직임이 끊겼다 (사용자 지적, 트레이스: 약 7ms + 8ms)
     if (!Platform.isMobile) {
       const wsEl = this.app.workspace.containerEl;
       let open = wsEl.hasClass("is-left-sidedock-open");
@@ -99,21 +104,100 @@ export const coreMethods = {
       // 파일 탐색기에서 끌 때마다 다시 판정하느라 렉이 걸렸다(추정). 표시는 남아 테마를 꺼도 재시작 전까지 느렸다
       const syncRight = () => document.body.toggleClass("lg-right-open", wsEl.hasClass("is-right-sidedock-open"));
       syncRight();
+      let rightWas = wsEl.hasClass("is-right-sidedock-open");
+      let animTimer = 0;
+      // 오른쪽 패널이 여닫히는 동안 편집창 맨 위 오른쪽 탭 묶음의 창 제어 자리를 지금 패널 폭에 맞춰 매 프레임 준다
+      // (테마 .lg-right-track: 여백 = 창 제어 자리 − 패널 폭, 0 아래로는 가지 않는다).
+      // Obsidian 은 여닫기 시작하는 순간 .mod-top-right-space 를 붙이거나 떼어, 닫을 때는 여백이 한 번에 늘어 버튼 묶음이 왼쪽으로 튀었다가 따라왔고,
+      // 열 때는 여백이 패널(약 0.13초)보다 느리게(0.26초) 줄어 제자리보다 왼쪽까지 갔다가 돌아왔다 (사용자 지적, 측정: 124px 튐, 15px 넘침).
+      // 패널 폭이 멈추면 뗀다. 끝 값이 표시 기준 여백과 같아 뗄 때 움직이지 않는다
+      let trackEl: HTMLElement | null = null;
+      let trackRaf = 0;
+      let trackStart = 0;
+      let trackLast = -1;
+      let trackSame = 0;
+      const stopTrack = () => {
+        window.cancelAnimationFrame(trackRaf);
+        if (trackEl) {
+          trackEl.removeClass("lg-right-track");
+          trackEl.style.removeProperty("--lg-rs-w");
+          trackEl.style.removeProperty("--lg-rs-k");
+        }
+        trackEl = null;
+      };
+      const trackFrame = () => {
+        const split = wsEl.querySelector<HTMLElement>(".workspace-split.mod-right-split");
+        if (!trackEl || !trackEl.isConnected || !split) {
+          stopTrack();
+          return;
+        }
+        const w = Math.round(split.getBoundingClientRect().width * 10) / 10;
+        trackSame = w === trackLast ? trackSame + 1 : 0;
+        if (w !== trackLast) trackEl.setCssProps({ "--lg-rs-w": `${w}px`, "--lg-rs-k": `${w}` });
+        trackLast = w;
+        const t = window.performance.now() - trackStart;
+        if ((t > PANEL_ANIM_MS && trackSame >= 3) || t > 1500) {
+          stopTrack();
+          return;
+        }
+        trackRaf = window.requestAnimationFrame(trackFrame);
+      };
+      const startTrack = () => {
+        stopTrack();
+        let best: HTMLElement | null = null;
+        let right = -Infinity;
+        for (const t of els(wsEl.querySelectorAll<HTMLElement>(".mod-root .workspace-tabs.mod-top"))) {
+          const r = t.getBoundingClientRect().right;
+          if (r > right) {
+            right = r;
+            best = t;
+          }
+        }
+        if (!best) return;
+        trackEl = best;
+        trackStart = window.performance.now();
+        trackLast = -1;
+        trackSame = 0;
+        best.addClass("lg-right-track");
+        trackFrame();
+      };
       const obs = new MutationObserver(() => {
         syncRight();
+        // 좌우 패널이 여닫히기 시작하면 그동안 화면 새로 맞추기를 미룬다 (requestRefresh, Obsidian 여닫기 움직임 약 0.25초)
+        const rightNow = wsEl.hasClass("is-right-sidedock-open");
+        if (rightNow !== rightWas || wsEl.hasClass("is-left-sidedock-open") !== open) {
+          this.panelBusyUntil = window.performance.now() + PANEL_ANIM_MS;
+          // 여닫는 동안만 위젯 틀을 따로 그린 층으로 (테마 body.lg-panel-anim): 틀(곡률 모양 모서리·그림자)을 매 프레임 다시 그려 끊겼다
+          // (측정: 여닫기 8번에 끊긴 프레임 30 → 0). 늘 따로 두면 패널 글자가 회색 안티에일리어싱으로 바뀔 수 있어 움직일 때만
+          document.body.addClass("lg-panel-anim");
+          window.clearTimeout(animTimer);
+          animTimer = window.setTimeout(() => document.body.removeClass("lg-panel-anim"), PANEL_ANIM_MS);
+        }
+        if (rightWas !== rightNow) startTrack();
+        rightWas = rightNow;
         const now = wsEl.hasClass("is-left-sidedock-open");
         if (now === open) return;
         open = now;
-        document.body.removeClass("lg-rib-anim");
-        void document.body.offsetWidth;
-        document.body.addClass("lg-rib-anim");
+        const ribs = els(wsEl.querySelectorAll<HTMLElement>(".workspace-ribbon:is(.mod-left, .mod-primary)"));
+        // 움직이는 중에 다시 여닫았을 때만 떼었다 붙여 처음부터 다시 돌린다
+        if (ribs.some((r) => r.hasClass("lg-rib-anim"))) {
+          ribs.forEach((r) => r.removeClass("lg-rib-anim"));
+          void wsEl.offsetWidth;
+        }
+        ribs.forEach((r) => r.addClass("lg-rib-anim"));
         window.clearTimeout(timer);
-        timer = window.setTimeout(() => document.body.removeClass("lg-rib-anim"), 520);
+        timer = window.setTimeout(() => ribs.forEach((r) => r.removeClass("lg-rib-anim")), 520);
+      });
+      this.register(() => {
+        window.clearTimeout(this.panelBusyTimer);
+        window.clearTimeout(animTimer);
+        document.body.removeClass("lg-panel-anim");
+        stopTrack();
       });
       obs.observe(wsEl, { attributes: true, attributeFilter: ["class"] });
       this.register(() => {
         obs.disconnect();
-        document.body.removeClass("lg-rib-anim");
+        wsEl.querySelectorAll(".lg-rib-anim").forEach((r) => r.removeClass("lg-rib-anim"));
         document.body.removeClass("lg-right-open");
       });
       // 편집창에 포커스가 있음을 body 에 알린다 (CSS: body.lg-editing, 패널 목록 글자 흐리게). 위와 같은 이유로 :has 대신
@@ -129,16 +213,29 @@ export const coreMethods = {
     }
 
     void this.setupFolderColors(raw);
+    // 휴대폰 파일 탐색기: 꾹 누른 줄이 떠오르고 그 밑에 메뉴창 (phone-row-menu.ts)
+    this.phoneRowMenus();
 
     const refresh = () => this.requestRefresh();
-    // 웹 뷰어 탭 줄 축소: 페이지 스크롤 위치를 주기적으로 묻는다 (몰입형 웹 보기와 상관없이, 끌 때 registerInterval 이 멈춘다)
-    if (!Platform.isPhone) this.registerInterval(window.setInterval(() => this.webMiniTick(), WEB_MINI_POLL_MS));
+    // 웹 뷰어 탭 줄 축소: 페이지 스크롤 위치를 주기적으로 묻는다 (몰입형 웹 보기와 상관없이). 웹 뷰어가 열려 있을 때만 돈다 (webMiniSync)
+    if (!Platform.isPhone) {
+      this.app.workspace.onLayoutReady(() => this.webMiniSync());
+      this.registerEvent(this.app.workspace.on("layout-change", () => this.webMiniSync()));
+      this.register(() => {
+        window.clearInterval(this.webMiniTimer);
+        this.webMiniTimer = 0;
+        window.clearInterval(this.webTintPoll);
+        this.webTintPoll = 0;
+      });
+    }
     this.app.workspace.onLayoutReady(refresh);
     this.registerEvent(this.app.workspace.on("layout-change", refresh));
     this.registerEvent(this.app.workspace.on("layout-change", () => {
       for (const doc of this.docs) this.snapTabBars(doc);
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", refresh));
+    // Sidebar Columns 플러그인이 칸을 접고 펼치면 배치 변경 없이 크기 다시 재기(resize)만 알린다 (sidebar.ts scFoldSync)
+    if (Platform.isDesktop) this.registerEvent(this.app.workspace.on("resize", () => this.scFoldSync()));
     // 파일 탐색기 문서 종류 기호: 열린 보기의 아이콘을 배운다
     this.app.workspace.onLayoutReady(() => this.learnViewIcons());
     // Obsidian 화면 요소가 그대로인지 (데스크톱만: 모바일은 리본·탭 줄 구조가 다르다)
@@ -148,6 +245,7 @@ export const coreMethods = {
     this.registerEvent(this.app.workspace.on("css-change", refresh));
     this.registerEvent(this.app.workspace.on("css-change", () => {
       for (const doc of this.docs) this.applyFolderColor(doc);
+      for (const doc of this.docs) this.applyTintHi(doc);
     }));
     // 탭 줄 축소: 파일을 열거나 탭을 바꾸면 그 탭 묶음의 탭 줄을 다시 편다
     const unMini = (leaf: WorkspaceLeaf) => {
@@ -191,6 +289,22 @@ export const coreMethods = {
     if (!Platform.isMobile) this.registerDomEvent(window, "blur", () => {
       for (const t of [60, 300, 1000]) window.setTimeout(() => !this.unloaded && findSettings(), t);
     });
+    // 휴대폰(Obsidian 1.16.2 부터): 서랍과 설정·대화상자 시트가 각각 별도 웹 화면(다른 document)인데 window-open 이 오지 않는다.
+    // 붙이지 않으면 누름 효과·토글·슬라이더 등이 서랍과 시트에서만 빠진다. 앱이 새 웹 화면을 띄울 때 본 창에 주는 알림을 듣고 찾는다
+    if (Platform.isMobile) {
+      const findSheets = () => {
+        if (this.unloaded) return;
+        const ws = this.app.workspace;
+        for (const d of [ws.leftSplit?.containerEl.ownerDocument, ws.rightSplit?.containerEl.ownerDocument, activeDocument]) if (d && d.body) this.attachDoc(d);
+        findSettings();
+      };
+      const soon = () => {
+        for (const t of [0, 100, 500, 1500]) window.setTimeout(findSheets, t);
+      };
+      window.addEventListener("native-window-opened", soon);
+      this.register(() => window.removeEventListener("native-window-opened", soon));
+      this.app.workspace.onLayoutReady(soon);
+    }
   },
 
   // body 에 플러그인 상태(클래스·뿌연 정도)를 반영
@@ -210,6 +324,9 @@ export const coreMethods = {
     const win = doc.defaultView;
     if (!win || Platform.isMobile) return;
     const dpr = win.devicePixelRatio || 1;
+    // 읽기(자리)를 좌우 패널 모두 먼저 하고 쓰기는 그다음에: 패널마다 읽고 쓰기를 번갈아 하면 첫 패널에 쓴 값 때문에
+    // 둘째 패널을 잴 때 배치를 한 번 더 강제했다 (layout-change 마다)
+    const writes: [HTMLElement, number][] = [];
     doc.querySelectorAll<HTMLElement>(".workspace-split.mod-sidedock .workspace-tab-header-container-inner").forEach((el) => {
       if (!el.offsetHeight || el.getAnimations().length) return;
       const cur = parseFloat(el.style.getPropertyValue("--lg-snap-y")) || 0;
@@ -217,8 +334,9 @@ export const coreMethods = {
       // 나와 위·아래로 번갈아 옮겨지며, 파일을 열 때마다(layout-change) 탭 줄이 흔들렸다 (사용자 지적)
       const top = (Math.round((el.getBoundingClientRect().top - cur) * 64) / 64) * dpr;
       const off = +((Math.round(top) - top) / dpr).toFixed(4);
-      if (Math.abs(off - cur) > 1e-3) el.setCssProps({ "--lg-snap-y": `${off}px` });
+      if (Math.abs(off - cur) > 1e-3) writes.push([el, off]);
     });
+    for (const [el, off] of writes) el.setCssProps({ "--lg-snap-y": `${off}px` });
   },
 
   // 좌우 패널 아크릴 (Windows 11 22H2 이상, 사용자 요청): 창 바탕을 투명하게 하고 시스템 아크릴 재질을 깐다(Electron 공개 API).
@@ -252,7 +370,8 @@ export const coreMethods = {
       }
     }
     document.body.classList.toggle("lg-acrylic", want);
-    document.body.classList.toggle("lg-tab-plain", this.tabPlain());
+    this.markTabList(this.app.workspace.leftSplit, "left");
+    this.markTabList(this.app.workspace.rightSplit, "right");
     this.acrylicTheme(want);
     this.acrylicHoles(want && !mac);
     if (mac && want) this.vibNudge();
@@ -263,15 +382,37 @@ export const coreMethods = {
   // 패널 탭이 심플(렌즈 없이 선택한 탭을 강조색으로) 방식인지. 좌우 패널 투명이 켜져 있으면 렌즈를 쓰지 않는다 (사용자 결정):
   // 렌즈가 떠 오는 화면에 패널 바탕이 없어 원래 탭 줄 테두리와 렌즈 안 테두리가 두 줄로 보였고, 맥은 렌즈가 매 프레임 다시 그려져
   // 반투명 덧칠 깜빡임이 늘었다(측정: 목록이 렌즈보다 4~10배 적다). 목록 방식 패널은 그대로 목록이다
-  tabPlain(this: GlassShelfPlugin) {
-    return this.settings.tabAnim === "none" || document.body.classList.contains("lg-acrylic");
+  // 패널은 왼쪽·오른쪽 따로 정한다(tabAnimOf). 요소를 주면 그 요소가 든 패널, 패널 밖이면 어느 한쪽이라도 심플인지
+  tabPlain(this: GlassShelfPlugin, el?: Element | null) {
+    const side = el ? this.tabSideOf(el) : null;
+    return side ? this.tabPlainOf(side) : this.tabPlainOf("left") || this.tabPlainOf("right");
   },
 
-  // 좌우 패널 투명을 켤 때 알린다: 렌즈를 쓰던 패널 탭이 심플로 보인다 (사용자 요청). 렌즈를 쓰는 패널이 없으면(심플, 양쪽 목록) 알리지 않는다
-  noticeSimpleTabs(this: GlassShelfPlugin) {
-    const s = this.settings;
-    if (s.tabAnim === "none" || (s.tabAnim === "list" && (s.tabListSides || "both") === "both")) return;
-    new Notice(tr("좌우 패널 투명이 켜져 있으면 탭 전환 효과는 렌즈 대신 심플로 보입니다.", "With see-through side panels on, the tab switch effect is shown as Simple instead of Lens."));
+  tabPlainOf(this: GlassShelfPlugin, side: "left" | "right") {
+    const a = this.tabAnimOf(side);
+    return a === "none" || (a === "lens" && document.body.classList.contains("lg-acrylic"));
+  },
+
+  // 요소가 든 패널 (데스크톱 좌우 패널, 모바일 서랍)
+  tabSideOf(this: GlassShelfPlugin, el: Element): "left" | "right" | null {
+    if (el.closest(".mod-left-split, .workspace-drawer.mod-left")) return "left";
+    if (el.closest(".mod-right-split, .workspace-drawer.mod-right")) return "right";
+    return null;
+  },
+
+  // 패널의 탭 전환 효과 (사용자 요청: 왼쪽·오른쪽 패널을 따로 고른다). 이 기기에 없는 효과는 렌즈다: 목록과 위젯은 휴대폰에 없다
+  tabAnimOf(this: GlassShelfPlugin, side: "left" | "right") {
+    const v = side === "left" ? this.settings.tabAnimLeft : this.settings.tabAnimRight;
+    // 위젯은 데스크톱과 태블릿(체험, 서랍 위젯 widget-tablet.ts), 휴대폰은 렌즈
+    if ((v === "list" && Platform.isPhone) || (v === "widget" && Platform.isPhone)) return "lens";
+    // 윈도우 좌우 패널 투명(설정)을 켜면 위젯은 심플로 본다 (사용자 요청). 맥 반투명 창은 위젯을 그대로 쓴다(패널 바탕을 따로 칠한다)
+    if (v === "widget" && this.sideSeeThrough()) return "none";
+    return v === "none" || v === "list" || v === "widget" ? v : "lens";
+  },
+
+  // 설정 "좌우 패널 투명"이 켜져 있는가 (윈도우 데스크톱만 있는 설정)
+  sideSeeThrough(this: GlassShelfPlugin) {
+    return !!this.settings.sideAcrylic && Platform.isWin && !Platform.isMobile;
   },
 
   vibNudge(this: GlassShelfPlugin) {
@@ -297,7 +438,6 @@ export const coreMethods = {
       was = now;
       if (this.unloaded) return;
       this.applyAcrylic(true);
-      if (now) this.noticeSimpleTabs();
     });
     this.translucentObs.observe(document.body, { attributes: true, attributeFilter: ["class"] });
   },
@@ -348,6 +488,30 @@ export const coreMethods = {
   // 라이트는 어두울수록 더 많이 끌어올리고, 다크는 밝을수록 더 많이 끌어내린다 (감마 곡선은 순수한 검정을 그대로 둬서 바꿨다). 테마는 --lg-lift-l·-d 를
   // 알약 흐림 사슬(--lg-haze)에 넣는다. 플러그인이 필터를 넣은 문서에만 변수를 붙인다(없으면 비워 둬 필터 사슬이 깨지지 않게).
   // 모바일은 알약 필터를 꺼 두는 것과 같은 까닭(매 프레임 뒤를 떠 옴)으로 뺀다. 애플 기기는 url() 필터를 못 써 원래 안 걸린다
+  // 틴트 때 위아래 하이라이트 진하기 (테마 --lg-tint-hi-a, 사용자 요청: 편집창 폴더 색 탭 줄과 같은 방식). 하이라이트는 흰색 그대로,
+  // 틴트를 섞은 편집창 위 알약 채움 색의 눈 기준 밝기(OKLab 명도) − 채도(HSV)로 밝을수록 50%, 채도가 높거나 어두울수록 20% 쪽.
+  // 채움 색은 다크·라이트 모드에 따라 달라 모드가 바뀌면(css-change) 다시 정한다
+  applyTintHi(this: GlassShelfPlugin, doc: Document) {
+    const b = doc.body;
+    if (!b) return;
+    const s = this.settings;
+    if (s.tint === "none") {
+      b.style.removeProperty("--lg-tint-hi-a");
+      return;
+    }
+    const color = s.tint === "accent" ? "var(--interactive-accent)" : s.tint === "obsidian" ? OBSIDIAN_PURPLE : s.tintColor;
+    const rgb = resolveRgb(doc, `color-mix(in srgb, ${color} ${s.tintLevel * 6}%, var(--lg-glass-bg))`);
+    const lum = rgb ? colorLightness(`rgb(${rgb.join(" ")})`, doc) : null;
+    if (!rgb || lum == null) {
+      b.style.removeProperty("--lg-tint-hi-a");
+      return;
+    }
+    const mx = Math.max(...rgb) / 255;
+    const sat = mx > 0 ? (mx - Math.min(...rgb) / 255) / mx : 0;
+    const k = Math.min(1, Math.max(0, lum - sat));
+    b.style.setProperty("--lg-tint-hi-a", (0.2 + 0.3 * k).toFixed(3));
+  },
+
   applyLift(this: GlassShelfPlugin, doc: Document) {
     const b = doc.body;
     if (!b) return;
@@ -437,20 +601,23 @@ export const coreMethods = {
     b.classList.toggle("lg-wc-compact", !!this.settings.compactWindowControls);
     this.applyDevicePx(doc);
     this.applyLift(doc);
-    // 틴트: 유리 위에 색을 옅게 한 겹 (CSS: body.lg-tinted)
+    // 틴트: 유리 바탕색에 틴트 색을 섞는다 (CSS: body.lg-tinted, --lg-tint-bg-p = 세기 × 1.5)
     const s = this.settings;
     const color = s.tint === "accent" ? "var(--interactive-accent)" : s.tint === "obsidian" ? OBSIDIAN_PURPLE : s.tintColor;
     b.classList.toggle("lg-tinted", s.tint !== "none");
+    // 하이라이트 계산이 계산된 색을 읽으므로 색을 써 넣기 전에 한다: 쓴 뒤에 읽으면 화면 전체를 한 번 더 계산했다 (측정)
+    this.applyTintHi(doc);
     b.style.setProperty("--lg-tint-color", color);
     b.style.setProperty("--lg-tint-p", `${s.tintLevel * 4}%`);
     // 흰 글자 토글 (CSS: body.lg-tint-ink-light, 라이트 모드에서만 효과)
     b.classList.toggle("lg-tint-ink-light", s.tint !== "none" && !!s.tintWhiteInk);
     // 선택된 패널 탭 색 설정은 없앴다 (사용자 요청). 테마 기본(강조색)을 쓴다. 예전 값이 남아 있지 않게 지운다
     b.style.removeProperty("--lg-active-tab-color");
-    // 패널 탭 설정 (CSS: body.lg-tab-plain / lg-tab-wide / lg-tab-names)
-    b.classList.toggle("lg-tab-plain", this.tabPlain());
+    // 패널 탭 설정 (CSS: body.lg-tab-wide / lg-tab-names(이름 붙임) / lg-tab-noicon(이름만)). 심플은 패널마다(.workspace-split.lg-tab-plain, markTabList)
+    b.classList.remove("lg-tab-plain");
     b.classList.toggle("lg-tab-wide", !!s.tabWide);
-    b.classList.toggle("lg-tab-names", !!s.tabNames);
+    b.classList.toggle("lg-tab-names", s.tabLabel !== "icon");
+    b.classList.toggle("lg-tab-noicon", s.tabLabel === "name");
     // 파일 탐색기 기호 (CSS: body.lg-ficon-none / lg-ficon-line). Obsidian 기호는 Obsidian 의 닫힌 폴더 기호(folder-closed)를
     // 그대로 떠서 마스크(--lg-folder-line)로 쓰고 폴더 색으로 칠한다
     b.classList.toggle("lg-ficon-none", s.fileIcons === "none");
@@ -569,17 +736,49 @@ export const coreMethods = {
 
   // 설정은 바로 반영하고, 파일 저장은 0.4초 모아서 한 번 한다 (검토 지적: 색 고르기·글자 칸은 입력할 때마다 data.json 을 썼다). 끌 때 남은 저장은 바로 한다
   async saveSettings(this: GlassShelfPlugin) {
-    this.applySettings();
+    const applied = this.applySoon();
     if (this.saveTimer) window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = 0;
       void this.saveData(this.settings);
     }, 400);
+    await applied;
+  },
+
+  // 색 고르기·슬라이더를 끄는 동안 값이 한 프레임에 여러 번 바뀌어도 화면에는 한 번만 적용한다 (측정: 한 번에 화면 전체 스타일 계산 약 30ms).
+  // 창이 가려져 프레임이 오지 않을 때(설정이 별도 창)는 100ms 뒤에
+  applySoon(this: GlassShelfPlugin): Promise<void> {
+    if (this.applyWait == null) {
+      this.applyWait = new Promise((done) => {
+        const run = () => {
+          if (this.applyWait == null) return;
+          window.cancelAnimationFrame(raf);
+          window.clearTimeout(late);
+          this.applyWait = null;
+          if (!this.unloaded) this.applySettings();
+          done();
+        };
+        const raf = window.requestAnimationFrame(run);
+        const late = window.setTimeout(run, 100);
+      });
+    }
+    return this.applyWait;
   },
 
   // 이벤트가 몰려 와도 한 프레임에 한 번만 갱신
   requestRefresh(this: GlassShelfPlugin) {
     if (this.unloaded) return;
+    // 좌우 패널이 여닫히는 동안은 끝난 뒤 한 번만: 여닫힐 때 Obsidian 이 레이아웃 변경을 알리고 편집창 폭도 매 프레임 바뀌어,
+    // 한 번에 약 20ms 인 새로 맞추기가 움직이는 동안 몇 번씩 돌아 프레임이 끊겼다 (사용자 지적, 트레이스: 여닫기 네 번에 8번 158ms)
+    const wait = (this.panelBusyUntil || 0) - window.performance.now();
+    if (wait > 0) {
+      if (!this.panelBusyTimer)
+        this.panelBusyTimer = window.setTimeout(() => {
+          this.panelBusyTimer = 0;
+          this.requestRefresh();
+        }, wait);
+      return;
+    }
     if (this.frame) return;
     this.frame = window.requestAnimationFrame(() => {
       this.frame = null;
@@ -598,6 +797,10 @@ export const coreMethods = {
     if (!Platform.isMobile) {
       this.setupSidebar(ws.leftSplit, "left");
       this.setupSidebar(ws.rightSplit, "right");
+      // 왼쪽 패널 플러그인 보기가 보관함 줄 밑에 깔리지 않게 (vault-clear.ts)
+      this.vaultClearAll();
+      // 위젯 방식: 편집창 툴바를 좌우 끝까지 (widget.ts)
+      this.widgetToolbar();
     } else {
       this.markTabList(ws.leftSplit, "left");
       this.markTabList(ws.rightSplit, "right");
@@ -605,6 +808,13 @@ export const coreMethods = {
       this.watchDrawerTabs(ws.rightSplit);
       this.setupDrawerMore(ws.leftSplit);
       this.setupDrawerMore(ws.rightSplit);
+      // 태블릿 서랍 위아래 나누기 (체험, drawer-split.ts)
+      this.drawerSplitWire(ws.leftSplit, "left");
+      this.drawerSplitWire(ws.rightSplit, "right");
+      // 태블릿 위젯 (체험, widget-tablet.ts)
+      this.drawerWidget(ws.leftSplit, "left");
+      this.drawerWidget(ws.rightSplit, "right");
+      this.drawerWidgetBar();
     }
     this.markBareHeads(ws.leftSplit);
     this.markBareHeads(ws.rightSplit);

@@ -4,6 +4,10 @@ import { HOVER_GLASS, MAGNET_COMPACT, EASE, DRAG_SCROLL_ZONE, DRAG_SCROLL_MAX, T
 import { LENS_TOGGLE } from "./refract";
 import type { GlassShelfPlugin } from "./host";
 
+// 스크롤바 자리에 마우스를 이만큼(ms) 멈춰 두면 스크롤바를 보인다. 이만큼(px) 넘게 움직이면 다시 센다 (attachScrollWatch)
+const SB_DWELL_MS = 350;
+const SB_DWELL_MOVE = 8;
+
 export const eventsMethods = {
   // 별도 창(설정·커뮤니티)의 창 제목을 왼쪽 요소 끝과 창 제어 알약 사이 가운데에 둔다
   placeTitle(this: GlassShelfPlugin, doc: Document) {
@@ -136,9 +140,8 @@ export const eventsMethods = {
     // body 의 직속 자식만 보고, 창·메뉴가 붙으면 그 안을 지켜본다
     const watchModal = (m: HTMLElement) => {
       if (!m.classList || !(m.classList.contains("modal-container") || m.classList.contains("bases-toolbar-menu"))) return;
-      if (!this.ddWatched) this.ddWatched = new WeakSet();
-      if (this.ddWatched.has(m)) return;
-      this.ddWatched.add(m);
+      if (!this.ddWatch) this.ddWatch = new WeakMap();
+      if (this.ddWatch.has(m)) return;
       this.markDropdownRows(m);
       // 창 안이 여러 번 바뀌어도 한 프레임에 한 번만 다시 표시한다 (검토 지적: 바뀔 때마다 동기로 다시 훑었다)
       let pend = 0;
@@ -151,9 +154,21 @@ export const eventsMethods = {
       });
       o.observe(m, { childList: true, subtree: true });
       this.observers.push(o);
+      this.ddWatch.set(m, o);
+    };
+    // 닫힌 창은 감시를 풀고 놓아준다: 목록에 남아 닫힌 창이 메모리에 쌓였다. 같은 요소가 다시 붙으면(Bases 메뉴) 위에서 새로 건다
+    const unwatch = (m: Node) => {
+      const o = this.ddWatch && this.ddWatch.get(m);
+      if (!o || m.isConnected) return;
+      o.disconnect();
+      this.ddWatch.delete(m);
+      this.observers = this.observers.filter((x) => x !== o);
     };
     els(doc.body.children).forEach(watchModal);
-    const bodyObs = new win.MutationObserver((recs) => recs.forEach((r) => r.addedNodes.forEach(watchModal)));
+    const bodyObs = new win.MutationObserver((recs) => recs.forEach((r) => {
+      r.addedNodes.forEach(watchModal);
+      r.removedNodes.forEach(unwatch);
+    }));
     bodyObs.observe(doc.body, { childList: true });
     this.observers.push(bodyObs);
   },
@@ -162,14 +177,16 @@ export const eventsMethods = {
   attachExplorerFocus(this: GlassShelfPlugin, doc: Document, win: typeof window) {
     // 파일 탐색기를 마지막으로 눌렀으면 body 에 lg-explorer-on 을 붙인다 (CSS: 선택한 문서가 강조색으로 빛난다).
     // 편집창이나 다른 패널을 누르면 뗀다. 메뉴·창(모달)·알림을 누를 때는 그대로 둔다 (우클릭 메뉴 등).
+    // 모바일은 터치로 다른 곳을 눌러도 떼지 않는다: 늘 강조색 (사용자 요청)
     // 파일을 누르면 Obsidian 이 편집창을 활성 칸으로 바꾸므로 활성 칸(.mod-active)이 아니라 마지막으로 누른 곳을 본다
+    if (Platform.isMobile) doc.body.classList.add("lg-explorer-on");
     this.registerDomEvent(
       doc,
       "pointerdown",
       (e) => {
         const t = e.target as HTMLElement;
         if (!isEl(t) || t.closest<HTMLElement>(".menu, .modal-container, .notice-container, .tooltip")) return;
-        doc.body.classList.toggle("lg-explorer-on", !!t.closest<HTMLElement>('.workspace-leaf-content[data-type="file-explorer"]'));
+        doc.body.classList.toggle("lg-explorer-on", (Platform.isMobile && e.pointerType === "touch") || !!t.closest<HTMLElement>('.workspace-leaf-content[data-type="file-explorer"]'));
         // 마지막으로 누른 좌우 패널에 lg-split-on (CSS: 목록 방식 탭 줄의 선택 탭이 그 패널을 눌렀을 때만 강조색, 아니면 회색. 사용자 요청)
         const sp = t.closest<HTMLElement>(".workspace-split.mod-sidedock");
         doc.querySelectorAll<HTMLElement>(".workspace-split.mod-sidedock").forEach((s) => s.classList.toggle("lg-split-on", s === sp));
@@ -227,6 +244,66 @@ export const eventsMethods = {
       },
       { capture: true, passive: true }
     );
+    // 스크롤바 자리에 마우스를 잠깐 멈춰 두어야 스크롤바를 보인다(CSS .lg-sb-hover). 지나가기만 하면 보이지 않는다
+    // (사용자 요청: 오른쪽 위젯 조절 표시로 가는 길에 편집창 스크롤바가 나타났다 사라졌다). 누르면(막대 끌기) 바로 보인다
+    if (!Platform.isMobile) {
+      let el: HTMLElement | null = null;
+      let timer = 0;
+      let ax = 0;
+      let ay = 0;
+      const off = () => {
+        win.clearTimeout(timer);
+        timer = 0;
+        if (el) el.classList.remove("lg-sb-hover");
+        el = null;
+      };
+      // 마우스가 그 요소의 세로 스크롤바 자리 위인지 (스크롤할 게 있을 때만)
+      const gutterOf = (e: PointerEvent): HTMLElement | null => {
+        const t = e.target;
+        if (!isEl(t) || t.scrollHeight <= t.clientHeight + 1) return null;
+        const r = t.getBoundingClientRect();
+        return e.clientX > r.left + t.clientLeft + t.clientWidth && e.clientX <= r.right ? t : null;
+      };
+      this.registerDomEvent(
+        doc,
+        "pointermove",
+        (e: PointerEvent) => {
+          const t = gutterOf(e);
+          if (t !== el) {
+            off();
+            if (!t) return;
+            el = t;
+          }
+          if (!el || el.classList.contains("lg-sb-hover")) return;
+          // 멈춘 자리에서 SB_DWELL_MOVE 넘게 움직이면 다시 센다
+          if (timer && Math.hypot(e.clientX - ax, e.clientY - ay) <= SB_DWELL_MOVE) return;
+          ax = e.clientX;
+          ay = e.clientY;
+          win.clearTimeout(timer);
+          const target = el;
+          timer = win.setTimeout(() => {
+            timer = 0;
+            if (el === target) target.classList.add("lg-sb-hover");
+          }, SB_DWELL_MS);
+        },
+        { passive: true }
+      );
+      this.registerDomEvent(doc, "pointerdown", (e: PointerEvent) => {
+        const t = gutterOf(e);
+        if (t) {
+          if (t !== el) off();
+          el = t;
+          win.clearTimeout(timer);
+          timer = 0;
+          t.classList.add("lg-sb-hover");
+        }
+      }, { capture: true, passive: true });
+      this.registerDomEvent(doc.documentElement, "mouseleave", off);
+      this.register(() => {
+        off();
+        doc.querySelectorAll(".lg-sb-hover").forEach((x) => x.classList.remove("lg-sb-hover"));
+      });
+    }
   },
 
   // 상태 표시줄 높이를 body 에 알린다
@@ -610,7 +687,7 @@ export const eventsMethods = {
     });
   },
 
-  // 패널 탭을 누를 때 탭 줄 스크롤 맞추기
+  // 패널 탭을 누를 때 탭 줄 스크롤 맞추기 (태블릿 서랍 보기 전환 알약도)
   attachPanelTabScroll(this: GlassShelfPlugin, doc: Document, win: typeof window) {
     // 패널 탭을 누르면 Obsidian 이 고른 탭을 탭 줄 맨 앞으로 스크롤하고, ··· 가 접히거나 펴지며 알약 폭이 바뀌어도
     // 스크롤이 밀린다. 누른 탭이 다 보이던 중이면 화면에서 그 자리에 그대로 두고,
@@ -620,9 +697,11 @@ export const eventsMethods = {
       "pointerdown",
       (e) => {
         if (e.button !== 0 || !isEl(e.target)) return;
-        const tab = (e.target as HTMLElement).closest<HTMLElement>(".mod-left-split .workspace-tab-header, .mod-right-split .workspace-tab-header");
+        // 태블릿 서랍의 보기 전환 알약(.workspace-drawer-tab-options-list)도 같다: 반쯤 가려진 탭을 누르면 스크롤하지 않아
+        // 렌즈가 가려진 탭 자리까지 알약 밖으로 나갔다 (사용자 지적)
+        const tab = (e.target as HTMLElement).closest<HTMLElement>(".mod-left-split .workspace-tab-header, .mod-right-split .workspace-tab-header, .workspace-drawer-tab-options-list > .workspace-tab-header");
         const inner = tab && tab.parentElement;
-        if (!inner || !inner.classList.contains("workspace-tab-header-container-inner")) return;
+        if (!inner || !inner.matches(".workspace-tab-header-container-inner, .workspace-drawer-tab-options-list")) return;
         if (inner.scrollWidth <= inner.clientWidth + 1) return;
         const ir = inner.getBoundingClientRect();
         const tr = tab.getBoundingClientRect();

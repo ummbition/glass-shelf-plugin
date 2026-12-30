@@ -1,8 +1,8 @@
 import type { View, WorkspaceLeaf, WorkspaceTabs } from "obsidian";
 import { Menu, MarkdownView, Platform, setIcon, setTooltip } from "obsidian";
-import { tr, INJECTED, HIDDEN, els, strs, layoutBottom, isEl } from "./util";
+import { tr, INJECTED, HIDDEN, els, strs, layoutBottom, isEl, laidOut } from "./util";
 import { isWebView, WEB_KEYS_PASS } from "./web-page";
-import { MENU_DROP, MINI_TOP, MINI_STEP, MINI_MS, MINI_EASE, MINI_PULL, ACT_MAX } from "./constants";
+import { MENU_DROP, MINI_TOP, MINI_STEP, MINI_MS, MINI_EASE, MINI_PULL, ACT_MAX, FIT_SETTLE_MS } from "./constants";
 import type { GlassShelfPlugin } from "./host";
 import type { LgState } from "./internal";
 
@@ -168,6 +168,7 @@ export const tabsMethods = {
     for (const leaf of leaves) {
       this.setupTabMenu(leaf);
       this.tabBookmark(leaf);
+      this.tabFolderColor(leaf);
       // 뷰가 바뀌면 헤더도 새로 만들어지므로 매번 다시 숨긴다
       const v = leaf.view;
       if (v && v.moreOptionsButtonEl) v.moreOptionsButtonEl.addClass(HIDDEN);
@@ -238,6 +239,8 @@ export const tabsMethods = {
   actionRoom(this: GlassShelfPlugin, tools: HTMLElement): number {
     const header = tools.parentElement;
     if (!header) return ACT_MAX;
+    // 숨은 탭 줄은 폭 0이라 버튼이 모두 퍼즐 메뉴로 들어갔다. 마지막으로 잰 값을 쓰고, 다시 보여 폭이 바뀌면 balanceTabs 가 다시 맞춘다
+    if (!laidOut(header)) return header.lgActRoom ?? ACT_MAX;
     const hs = getComputedStyle(header);
     const ts = getComputedStyle(tools);
     const w = header.clientWidth - parseFloat(hs.paddingLeft) - parseFloat(hs.paddingRight);
@@ -249,7 +252,7 @@ export const tabsMethods = {
     const acts = tools.querySelectorAll<HTMLElement>(":scope > .lg-act-btn").length;
     const base = tools.offsetWidth - acts * per;
     const free = (w - center) / 2 - gap - base;
-    return Math.max(0, Math.min(ACT_MAX, Math.floor(free / per)));
+    return (header.lgActRoom = Math.max(0, Math.min(ACT_MAX, Math.floor(free / per))));
   },
 
   // 퍼즐 버튼 메뉴: 묶인 버튼마다 항목 하나. 이름은 원래 버튼 이름의 첫 줄, 기호는 원래 버튼 기호. 누르면 원래 버튼을 누른다
@@ -475,6 +478,26 @@ export const tabsMethods = {
 
   // 탭 줄(트랙)이 편집창 가운데 오도록, 왼쪽(뒤로·앞으로)과 오른쪽(읽기·+·목록·창 제어 자리) 폭 차이만큼
   // 좁은 쪽에 빈칸을 둔다. 빈칸은 탭이 많아 자리가 모자라면 먼저 줄어든다 (CSS: .lg-tab-balance)
+  // 편집창 탭이 많아 줄어들 때 선택 탭은 최소 폭(테마, 기본 탭 폭의 0.6배)을 갖고, 나머지 탭은 남은 자리를 똑같이 나눈 몫을
+  // 최소 폭으로 갖는다 (사용자 요청). 선택이 바뀌면 전 탭은 선택 폭 → 몫, 새 탭은 몫 → 선택 폭으로 같은 구간을 같은 전환으로 오가
+  // 나머지 탭이 넓어졌다 줄어들지 않는다. 몫 없이 최소 폭 0 에서 오가면 두 탭이 실제로 변하기 시작하는 시점이 달라 나머지가 출렁였다 (사용자 지적).
+  // 몫은 테마가 탭 줄 폭의 백분율로 계산하고, 여기서는 탭 수(--lg-tab-n)와 탭 사이 간격 합(--lg-tab-gaps)만 넣는다(탭을 열고 닫을 때만 바뀐다).
+  // 예전엔 몫을 픽셀로 재서 넣어, 좌우 패널을 여닫는 동안 편집창 폭이 바뀔 때마다 상속되는 변수가 매 프레임 바뀌고 탭 줄 전체 스타일을 다시 계산해
+  // 프레임이 끊겼다 (사용자 지적, 측정: 이것만 끄면 여닫기 8번에 끊긴 프레임 10 → 0)
+  tabShare(this: GlassShelfPlugin, tabsEl: HTMLElement, inner: HTMLElement) {
+    const n = tabsEl.classList.contains("mod-stacked") || !tabsEl.closest(".mod-root") ? 0 : inner.querySelectorAll(":scope > .workspace-tab-header:not(.lg-tab-leaving)").length;
+    if (n < 2) {
+      if (inner.style.getPropertyValue("--lg-tab-n")) {
+        inner.style.removeProperty("--lg-tab-n");
+        inner.style.removeProperty("--lg-tab-gaps");
+      }
+      return;
+    }
+    if (inner.style.getPropertyValue("--lg-tab-n") === String(n)) return;
+    const gap = parseFloat(getComputedStyle(inner).columnGap) || 0;
+    inner.setCssProps({ "--lg-tab-n": String(n), "--lg-tab-gaps": `${(gap * (n - 1)).toFixed(1)}px` });
+  },
+
   balanceTabs(this: GlassShelfPlugin, tabsEl: HTMLElement) {
     const header = tabsEl.querySelector<HTMLElement>(":scope > .workspace-tab-header-container");
     const inner = header && header.querySelector<HTMLElement>(":scope > .workspace-tab-header-container-inner");
@@ -500,10 +523,17 @@ export const tabsMethods = {
     const now = (header.ownerDocument.defaultView || window).performance.now();
     if (header.lgBalanceAt != null && now - header.lgBalanceAt < 4) return;
     header.lgBalanceAt = now;
-    // 탭 줄 폭이 바뀌면 보기 헤더 버튼을 몇 개 둘지 다시 정한다 (actionRoom)
+    this.tabShare(tabsEl, inner);
+    // 탭 줄 폭이 바뀌면 보기 헤더 버튼을 몇 개 둘지 다시 정한다 (actionRoom). 폭이 멈춘 뒤 한 번만: 패널을 여닫는 동안 매 프레임 폭이 바뀌어
+    // 화면 새로 맞추기(약 20ms)가 프레임마다 돌아 끊겼다 (사용자 지적)
     if (Math.abs(header.clientWidth - (header.lgFitW || 0)) > 8) {
-      header.lgFitW = header.clientWidth;
-      this.requestRefresh();
+      const win = header.ownerDocument.defaultView || window;
+      win.clearTimeout(header.lgFitTimer);
+      header.lgFitTimer = win.setTimeout(() => {
+        if (this.unloaded || !header.isConnected) return;
+        header.lgFitW = header.clientWidth;
+        this.requestRefresh();
+      }, FIT_SETTLE_MS);
     }
     const hr = header.getBoundingClientRect();
     const cs = getComputedStyle(header);
@@ -708,6 +738,12 @@ export const tabsMethods = {
         });
         obs.observe(box, { childList: true });
         this.observers.push(obs);
+        // 보기가 닫히면 감시를 풀고 놓아준다: 목록에 남아 닫힌 탭의 편집기가 통째로 메모리에 쌓였다
+        view.register(() => {
+          obs.disconnect();
+          this.titleWatched.delete(box);
+          this.observers = this.observers.filter((x) => x !== obs);
+        });
       }
     }
   },
@@ -726,14 +762,6 @@ export const tabsMethods = {
       if (node.parentElement !== (holder || el)) continue;
       parent.insertBefore(node, next && next.parentElement === parent ? next : null);
     }
-  },
-
-  // 보기의 버튼 줄 (Bases 툴바, Kanban 보드 버튼 줄). 없거나 숨어 있으면 null
-  viewBar(this: GlassShelfPlugin, view: View): HTMLElement | null {
-    const type = view.getViewType();
-    const sel = type === "bases" ? ":scope > .view-content > .bases-header" : type === "kanban" ? ":scope > .view-header" : null;
-    const el = sel ? view.containerEl.querySelector<HTMLElement>(sel) : null;
-    return el && el.getClientRects().length ? el : null;
   },
 
   // 경로 알약이 첫 줄에 보이는지 (경로 표시를 켰거나 탭 쌓기 모드, 휴대폰 제외)
@@ -784,19 +812,23 @@ export const tabsMethods = {
       this.webWire(view);
       this.webInject(view, false);
       this.webTint(view);
-    } else if (tabsEl.classList.contains("lg-web-tinted")) {
-      tabsEl.classList.remove("lg-web-tinted");
-      const h = tabsEl.querySelector<HTMLElement>(":scope > .workspace-tab-header-container");
-      if (h) { h.classList.remove("lg-glass-mix", "lg-glass-dk"); h.style.removeProperty("--lg-glass-t"); }
+    } else {
+      // 폴더 색 탭 줄: 문서가 든 폴더의 색을 그대로 탭 줄 유리판에 칠한다 (사용자 요청, 설정 folderTint)
+      // Notebook Navigator 에서 폴더 글자색(색상)을 정했으면 알약은 그 색을 따른다 (사용자 요청). 유리판은 배경색
+      const fc = isWeb ? "" : this.folderTintOf(view);
+      const pc = isWeb ? "" : this.folderPillOf(view);
+      const doc = tabsEl.ownerDocument;
+      if (fc || pc) this.paintTabTint(tabsEl, fc ? this.darkDim(fc, doc) : null, true, pc ? this.darkDim(pc, doc) : "");
+      else if (tabsEl.classList.contains("lg-web-tinted") || tabsEl.classList.contains("lg-folder-tinted")) this.paintTabTint(tabsEl, null);
     }
+    // 창 제어 알약도 툴바 알약 바탕을 따른다 (위젯 방식)
+    this.widgetWc();
+    // 판 색이 정해진 뒤 탭 Iconic 기호의 대비를 다시 맞춘다
+    tabsEl.querySelectorAll<HTMLElement>(":scope > .workspace-tab-header-container .workspace-tab-header.lg-tab-fc").forEach((h) => this.tabIconFix(h));
     if (switched) {
       void slab.offsetWidth;
       slab.classList.remove("lg-no-tr");
     }
-    // Bases 툴바·Kanban 보드 버튼 줄처럼 보기마다 쓰는 버튼 줄은 탭 줄 띠가 아래로 넓어진 것처럼 보이게 한다 (사용자 요청).
-    // 버튼 줄은 탭 줄보다 아래 층이라 띠를 늘리면 버튼을 덮으므로, 같은 띠를 버튼 줄 뒤(테마 ::before)에 따로 깔고 탭 줄 띠의 밑변은 숨긴다
-    const bar = view && !Platform.isMobile ? this.viewBar(view) : null;
-    tabsEl.classList.toggle("lg-slab-ext", !!bar);
 
     const isMd = view instanceof MarkdownView;
     // 숨길 때 바로 없애지 않고 폭을 접어서, 탭 길이가 부드럽게 바뀌게 한다

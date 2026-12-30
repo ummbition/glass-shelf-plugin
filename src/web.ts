@@ -1,8 +1,8 @@
 import type { View, WorkspaceLeaf } from "obsidian";
 import { setTooltip } from "obsidian";
 import { tr, INJECTED, isEl, placeSugg } from "./util";
-import { isWebView, WEB_CARD_K, WEB_PAGE_SCRIPT, WEB_MOUSE_SCRIPT, WEB_SCROLL_SCRIPT, WEB_COLOR_SCRIPT, WEB_TINT_POLL_MS, webHost, WEB_DARK_DIM, WEB_DARK_DIM_FROM } from "./web-page";
-import { colorDim, GLASS_MIX_LO, GLASS_MIX_HI, colorLightness } from "./color";
+import { isWebView, WEB_CARD_K, WEB_PAGE_SCRIPT, WEB_MOUSE_SCRIPT, WEB_SCROLL_SCRIPT, WEB_COLOR_SCRIPT, WEB_TINT_POLL_MS, WEB_MINI_POLL_MS, webHost, WEB_DARK_DIM, WEB_DARK_DIM_FROM } from "./web-page";
+import { colorDim, GLASS_MIX_LO, GLASS_MIX_HI, colorLightness, resolveRgb, softLight } from "./color";
 import { EASE } from "./constants";
 import type { GlassShelfPlugin } from "./host";
 
@@ -22,6 +22,17 @@ export const webMethods = {
   // 웹 뷰어 탭 줄 축소 (사용자 요청): 보이는 웹 탭의 페이지 스크롤 위치를 물어 편집창과 같은 판단(miniFeed)에 넣는다.
   // 같은 질문으로 마우스 옆 버튼 요청(WEB_MOUSE_SCRIPT)도 받는다.
   // 앞 질문이 끝나기 전엔 다시 묻지 않는다. 여백을 다시 맞춘 직후(lgMiniSkip)는 그 때문에 옮긴 스크롤을 기준으로만 삼는다
+  // 페이지 스크롤 묻기(webMiniTick)는 웹 뷰어 탭이 하나라도 있을 때만 돌린다 (검토 지적: 웹 뷰어가 없어도 WEB_MINI_POLL_MS 마다 깨어났다).
+  // 탭을 열고 닫으면 레이아웃이 바뀌어 다시 맞춘다
+  webMiniSync(this: GlassShelfPlugin) {
+    const want = !this.unloaded && this.app.workspace.getLeavesOfType("webviewer").length > 0;
+    if (want && !this.webMiniTimer) this.webMiniTimer = window.setInterval(() => this.webMiniTick(), WEB_MINI_POLL_MS);
+    else if (!want && this.webMiniTimer) {
+      window.clearInterval(this.webMiniTimer);
+      this.webMiniTimer = 0;
+    }
+  },
+
   webMiniTick(this: GlassShelfPlugin) {
     if (this.unloaded || document.hidden) return;
     this.app.workspace.getLeavesOfType("webviewer").forEach((leaf) => {
@@ -369,6 +380,7 @@ export const webMethods = {
     // 연결 표시와 리스너는 플러그인 쪽에 둔다: 웹 뷰어(요소)에 남기면 플러그인을 다시 켰을 때 "이미 연결됨"으로 보고 건너뛰고,
     // 옛 리스너는 꺼진 플러그인을 계속 깨웠다 (검토 지적). registerDomEvent 는 끌 때 리스너를 뗀다
     if (!this.wvWired) this.wvWired = new WeakSet();
+    if (wv) this.webTintSync();
     if (!wv || this.wvWired.has(wv)) return;
     this.wvWired.add(wv);
     this.registerDomEvent(wv as HTMLElement, "dom-ready" as keyof HTMLElementEventMap, () => {
@@ -383,17 +395,25 @@ export const webMethods = {
     this.registerDomEvent(wv as HTMLElement, "did-stop-loading" as keyof HTMLElementEventMap, () => this.webReadTint(view));
     this.registerDomEvent(wv as HTMLElement, "did-navigate-in-page" as keyof HTMLElementEventMap, () => this.webReadTint(view));
     if (view.webviewMounted) this.webInject(view, true);
-    // 보이는 웹 페이지 색을 주기적으로 다시 읽는다 (플러그인 전체에 하나, 끌 때 registerInterval 이 멈춘다)
-    if (!this.webTintPoll) {
-      this.webTintPoll = window.setInterval(() => {
-        if (this.unloaded || !this.settings.webTint) return;
-        this.app.workspace.getLeavesOfType("webviewer").forEach((leaf) => {
-          const tabs = leaf.parent && leaf.parent.containerEl;
-          if (tabs && this.activeLeafOf(tabs) === leaf) this.webReadTint(leaf.view);
-        });
-      }, WEB_TINT_POLL_MS);
-      this.registerInterval(this.webTintPoll);
-    }
+  },
+
+  // 보이는 웹 페이지 색을 주기적으로 다시 읽는다 (플러그인 전체에 하나). 웹 뷰어가 모두 닫히거나 설정을 끄면 스스로 멈추고,
+  // 다시 웹 탭을 맞출 때(webWire) 켠다
+  webTintSync(this: GlassShelfPlugin) {
+    if (this.webTintPoll || this.unloaded || !this.settings.webTint) return;
+    this.webTintPoll = window.setInterval(() => {
+      const leaves = this.app.workspace.getLeavesOfType("webviewer");
+      if (this.unloaded || !this.settings.webTint || !leaves.length) {
+        window.clearInterval(this.webTintPoll);
+        this.webTintPoll = 0;
+        return;
+      }
+      if (document.hidden) return;
+      leaves.forEach((leaf) => {
+        const tabs = leaf.parent && leaf.parent.containerEl;
+        if (tabs && this.activeLeafOf(tabs) === leaf) this.webReadTint(leaf.view);
+      });
+    }, WEB_TINT_POLL_MS);
   },
 
   // 웹 뷰어 마우스 옆 버튼 (WEB_MOUSE_SCRIPT): 페이지가 준비될 때마다 넣는다. 몰입형 웹 보기와 상관없이
@@ -526,21 +546,66 @@ export const webMethods = {
     const leaf = view.leaf;
     const tabs = leaf && leaf.parent && leaf.parent.containerEl;
     if (!tabs || this.activeLeafOf(tabs) !== leaf) return;
-    // 다크 모드면 페이지 배경색에 검정을 조금 섞는다 (사용자 요청)
-    const dark = tabs.ownerDocument.body.classList.contains("theme-dark");
     // 새 탭(빈 화면)은 웹 페이지가 아니라 Obsidian 화면이므로 칠하지 않는다. 뒤의 빈 웹 화면(about:blank) 흰색을 읽어
     // 탭 줄 버튼·경로·선택 탭이 회색 유리로 바뀌었다 (사용자 지적)
     const tint = view.mode === "webview" ? view.lgTint : null;
-    const L0 = tint && dark ? colorLightness(tint, tabs.ownerDocument) : null;
+    this.paintTabTint(tabs, tint ? this.darkDim(tint, tabs.ownerDocument) : null);
+  },
+
+  // 다크 모드면 탭 줄 색에 검정을 조금 섞는다 (사용자 요청: 웹 페이지 색, 폴더 색 탭 줄도 웹 뷰어와 같게).
+  // 밝은 색일수록 더: OKLab 명도 WEB_DARK_DIM_FROM 부터 섞기 시작해 흰색에서 WEB_DARK_DIM 까지
+  darkDim(this: GlassShelfPlugin, c: string, doc: Document): string {
+    if (!doc.body.classList.contains("theme-dark")) return c;
+    const L0 = colorLightness(c, doc);
     const k = L0 == null ? 0 : WEB_DARK_DIM * Math.min(1, Math.max(0, (L0 - WEB_DARK_DIM_FROM) / (1 - WEB_DARK_DIM_FROM)));
-    const c = k > 0 ? colorDim(tint, k, tabs.ownerDocument) : tint;
+    return k > 0 ? colorDim(c, k, doc) : c;
+  },
+
+  // 태블릿 상태 표시줄 자리(시계·배터리 줄)도 맨 위 탭 줄 유리판 색으로 (사용자 요청). Obsidian 은 모바일에서 편집창 칸(.mod-root)에
+  // 안전 영역만큼 위 여백을 두고 시스템 상태 표시줄 색으로 칠해, 탭 줄 색이 바뀌어도 그 줄은 그대로였다. 유리판은 탭 묶음이 넘침을 잘라
+  // 위로 늘릴 수 없어, 맨 위 줄 탭 묶음(여럿이면 지금 묶음)의 색을 편집창 칸에 옮겨 단다(테마 .lg-status-tinted, --lg-status-tint)
+  statusTint(this: GlassShelfPlugin) {
+    const root = this.app.workspace.rootSplit && this.app.workspace.rootSplit.containerEl;
+    if (!root) return;
+    const tops = Array.from(root.querySelectorAll<HTMLElement>(".workspace-tabs.mod-top"));
+    const top = tops.find((t) => t.classList.contains("mod-active")) || tops[0];
+    const c = root.ownerDocument.body.classList.contains("is-tablet") && top && top.classList.contains("lg-web-tinted") ? top.style.getPropertyValue("--lg-web-tint") : "";
+    // 고정한 서랍(편집창 옆에 붙어 상태 표시줄 자리까지 차지한다)도 같은 색을 단다 (사용자 지적: 편집창 폭에만 색이 들어가 서랍 위는 비었다, 테마 .workspace-drawer.lg-status-tinted)
+    const ws = this.app.workspace;
+    const els2 = [root, ws.leftSplit && ws.leftSplit.containerEl, ws.rightSplit && ws.rightSplit.containerEl].filter((e): e is HTMLElement => !!e);
+    for (const el of els2) {
+      el.classList.toggle("lg-status-tinted", !!c);
+      if (c) {
+        if (el.style.getPropertyValue("--lg-status-tint") !== c) el.style.setProperty("--lg-status-tint", c);
+      } else el.style.removeProperty("--lg-status-tint");
+    }
+  },
+
+  // 탭 줄 유리판·버튼을 한 색으로 칠한다(웹 페이지 대표 색, 폴더 색 탭 줄). c 가 비면 되돌린다.
+  // folder: 폴더 색이면 .lg-folder-tinted. 그 위 버튼은 기본 유리라 유리 세트를 섞지 않는다 (사용자 요청).
+  // 버튼 유리 채움은 기본 유리 바탕(--lg-glass-bg)을 폴더 색에 소프트 라이트로 섞은 색(--lg-folder-fill, 테마가 채움에 쓴다):
+  // 채움에만 섞기를 걸면 알약이 층을 따로 묶어 판까지 닿지 않아, 판 색에 섞은 결과를 미리 계산해 넣는다 (사용자 요청: 채움에만 소프트 라이트).
+  // 외곽선·양옆 선도 원래 색(검정)을 폴더 색에 소프트 라이트로 섞은 색(--lg-folder-edge)으로 (사용자 요청). 폴더 기호 마스크(--lg-folder-line, body)와 이름을 나눈다
+  // pill: 폴더 색 탭 줄에서 알약만 따로 따르는 색(Notebook Navigator 폴더 글자색). 없으면 c 를 따른다. c 없이 pill 만 있으면 유리판은 칠하지 않는다
+  paintTabTint(this: GlassShelfPlugin, tabs: HTMLElement, c: string | null, folder = false, pill = "") {
     if (c) tabs.setCssProps({ "--lg-web-tint": c });
+    else tabs.style.removeProperty("--lg-web-tint");
     tabs.classList.toggle("lg-web-tinted", !!c);
+    const base = folder ? pill || c : null;
+    tabs.classList.toggle("lg-folder-tinted", !!base);
+    const doc = tabs.ownerDocument;
+    const src = base ? resolveRgb(doc, "var(--lg-glass-bg)") : null;
+    const dst = base && src ? resolveRgb(doc, base) : null;
+    if (src && dst) tabs.setCssProps({ "--lg-folder-fill": softLight(src, dst), "--lg-folder-edge": softLight([0, 0, 0], dst) });
+    else {
+      tabs.style.removeProperty("--lg-folder-fill");
+      tabs.style.removeProperty("--lg-folder-edge");
+    }
     // 유리 세트: 대표 색 밝기에 따라 라이트·다크 유리 값을 섞는다 (모드와 상관없이, 사용자 요청). 라이트 유리의 흰 반사광이
     // 어두운 색 위에서 너무 밝게 떴고, 둘 중 하나로 바꾸면 중간 밝기 색에서 어색했다. OKLab 명도 GLASS_MIX_LO 이하는 다크,
     // GLASS_MIX_HI 이상은 라이트, 그 사이는 명도에 비례해 섞는다
     const header = tabs.querySelector<HTMLElement>(":scope > .workspace-tab-header-container");
-    const L = c ? colorLightness(c, tabs.ownerDocument) : null;
+    const L = c && !folder ? colorLightness(c, tabs.ownerDocument) : null;
     if (header) {
       header.classList.toggle("lg-glass-mix", L != null);
       const t = L != null ? Math.round(Math.min(1, Math.max(0, (GLASS_MIX_HI - L) / (GLASS_MIX_HI - GLASS_MIX_LO))) * 1000) / 1000 : 0;
@@ -549,7 +614,23 @@ export const webMethods = {
       // 밝기 곡선(필터라 섞을 수 없다)은 다크 쪽이 많으면 다크 곡선 (.lg-glass-dk, 테마). 라이트 곡선은 어두운 페이지 위에서
       // 알약 가장자리를 밝혀 흰 테두리처럼 보였다 (사용자 지적)
       header.classList.toggle("lg-glass-dk", L != null && t >= 0.5);
+      // 폴더 색 탭 줄의 위아래 하이라이트 진하기는 알약 채움 색의 밝기와 채도로 정한다 (사용자 요청, 테마 --lg-folder-hi-a).
+      // 색 고르기 네모(가로 채도·세로 밝기)에서 같은 진하기를 이은 선이 오른쪽 위에서 왼쪽 아래로 그어지게: 밝기 − 채도.
+      // 밝기는 눈에 보이는 밝기(OKLab 명도)라 색상도 반영된다: 같은 채도여도 노랑은 흰색에 가깝고 파랑·보라는 어둡다 (사용자 요청).
+      // 채도는 HSV 채도. 밝고 채도 낮은 색(흰색 쪽)은 라이트 유리 값(흰색 50%), 채도가 높거나 어두울수록 다크 유리 값(20%) 쪽으로 연해진다.
+      // 예전엔 모드에 따라 70%·30% 로 고정이라 어두운 폴더 색 위에서 흰 선이 너무 밝게 떴다
+      const fill = tabs.style.getPropertyValue("--lg-folder-fill");
+      const rgb = fill ? resolveRgb(tabs.ownerDocument, fill) : null;
+      const lum = fill ? colorLightness(fill, tabs.ownerDocument) : null;
+      if (rgb && lum != null) {
+        const mx = Math.max(...rgb) / 255;
+        const mn = Math.min(...rgb) / 255;
+        const sat = mx > 0 ? (mx - mn) / mx : 0;
+        const k = Math.min(1, Math.max(0, lum - sat));
+        header.setCssProps({ "--lg-folder-hi-a": (0.2 + 0.3 * k).toFixed(3) });
+      } else header.style.removeProperty("--lg-folder-hi-a");
     }
+    this.statusTint();
   },
 
   // 색을 칠한 웹 탭 줄에서 연 메뉴·주소 카드·주소 제안도 같은 색 유리로 (사용자 요청). from 이 그 탭 줄이나 이미 칠한 팝업 안에 있으면
@@ -562,7 +643,7 @@ export const webMethods = {
       tint = pop.style.getPropertyValue("--lg-web-tint");
       t = pop.style.getPropertyValue("--lg-glass-t");
     } else {
-      const tabs = from.closest<HTMLElement>(".mod-root .workspace-tabs.lg-web-tinted");
+      const tabs = from.closest<HTMLElement>(".mod-root .workspace-tabs.lg-web-tinted:not(.lg-folder-tinted)");
       if (!tabs) return;
       const header = tabs.querySelector<HTMLElement>(":scope > .workspace-tab-header-container");
       tint = tabs.style.getPropertyValue("--lg-web-tint");
@@ -582,7 +663,7 @@ export const webMethods = {
     });
     for (const doc of this.docs) {
       if (!doc.body) continue;
-      doc.querySelectorAll<HTMLElement>(".lg-web-tinted").forEach((el: HTMLElement) => el.classList.remove("lg-web-tinted"));
+      doc.querySelectorAll<HTMLElement>(".lg-web-tinted").forEach((el: HTMLElement) => el.classList.remove("lg-web-tinted", "lg-folder-tinted"));
       doc.querySelectorAll<HTMLElement>(".mod-root .lg-glass-mix").forEach((el: HTMLElement) => { el.classList.remove("lg-glass-mix", "lg-glass-dk"); el.style.removeProperty("--lg-glass-t"); });
     }
   },

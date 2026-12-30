@@ -10,7 +10,9 @@ export const HOVER_GLASS = [
   ".bases-kanban-column-footer > .text-icon-button",
   ".mod-left-split .workspace-tab-header",
   ".mod-right-split .workspace-tab-header",
-  ".titlebar-button-container.mod-right .titlebar-button",
+  // 위젯 조절 표시를 펼쳤을 때의 위아래 화살표 (탭 기호처럼 한 자리)
+  ".lg-wg-open > .lg-wg-dots > .lg-wg-arrow",
+  "body.lg-wc-compact .titlebar-button-container.mod-right .titlebar-button",
   "input.task-list-item-checkbox",
 ].join(", ");
 
@@ -40,16 +42,22 @@ export const MORPH_DASH = 30;
 export const BASES_MENU_BTN = ":is(.bases-toolbar-views-menu, .bases-toolbar-result-count, .bases-toolbar-sort-menu, .bases-toolbar-group-menu, .bases-toolbar-filter-menu, .bases-toolbar-properties-menu) > .text-icon-button";
 // 모바일 누름 효과: 스크롤로 보는 손가락 이동 거리(px, PRESS_SLOP)와, 스크롤이면 시작한 효과를 거꾸로 되감는 빠르기(배속)
 export const PRESS_ABORT_RATE = 2;
-// 꾹 눌렀다 뗄 때 가장 커진 모습에서 원래대로 돌아오는 시간(ms)
-export const HOLD_RETURN_MS = 260;
-// 꾹 누를 때 가장 큰 자리 앞 이만큼의 진행도 구간에서 재생 속도를 차츰 늦춰 부드럽게 멈춘다
+// 메뉴 흰 빛을 꾹 누를 때 가장 밝은 자리 앞 이만큼의 진행도 구간에서 재생 속도를 차츰 늦춰 부드럽게 멈춘다
 export const HOLD_EASE_SPAN = 0.14;
+// 단독 원형 버튼 누름 효과가 가장 클 때 흰 원 배율 (사용자 요청, 예전 1.28)
+export const PRESS_POP_K = 1.2;
+// 두 단계 누름: 커지기는 원래 효과의 가장 큰 자리까지 걸리던 시간에 이 배율을 곱해 더 빠르게, 짧은 클릭은 머물지 않고 곧바로 돌아온다 (사용자 요청)
+export const PRESS_GROW_K = 0.6;
 export const PRESS_SLOP = 10;
 export const MORPH_OVERSHOOT = 5;
 // 창이 펼쳐질 때 펼쳐지는 방향으로 살짝 밀렸다 돌아오는 거리(px)
 export const MORPH_NUDGE = 3;
 // 버튼 밑에 여는 메뉴(패널 ···, 편집창 ≡·탭 목록)와 버튼 사이 간격(px)
 export const MENU_DROP = 6;
+// 휴대폰 서랍의 보관함 이름과 파일·폴더 개수 (안에 투명한 select 가 있다)
+export const PHONE_VAULT = ".workspace-drawer-header-left";
+// 휴대폰 서랍의 ··· 버튼 (Obsidian 1.16.2 부터)
+export const PHONE_MORE = ".workspace-drawer-tab-menu";
 // 탭 줄 오른쪽 묶음에 바로 둘 보기 헤더 버튼 최대 수. 넘거나 자리가 모자라면 나머지는 퍼즐 버튼 메뉴로
 export const ACT_MAX = 5;
 
@@ -94,7 +102,7 @@ export const PRESS_RIPPLE = [
   ".lg-path-pill .clickable-icon",
   ".side-dock-actions .side-dock-ribbon-action",
   ".side-dock-settings .side-dock-ribbon-action",
-  ".titlebar-button-container.mod-right .titlebar-button",
+  "body.lg-wc-compact .titlebar-button-container.mod-right .titlebar-button",
 ].join(", ");
 
 // 버튼이 든 컨테이너 알약
@@ -113,7 +121,7 @@ export const PRESS_SCALE = [
   ".lg-path-pill .clickable-icon",
   ".side-dock-actions .side-dock-ribbon-action",
   ".side-dock-settings .side-dock-ribbon-action",
-  ".titlebar-button-container.mod-right .titlebar-button",
+  "body.lg-wc-compact .titlebar-button-container.mod-right .titlebar-button",
   ".mod-left-split .workspace-tab-header-container .workspace-tab-header",
   ".mod-right-split .workspace-tab-header-container .workspace-tab-header",
   ".workspace-drawer-vault-switcher",
@@ -124,6 +132,7 @@ export const PRESS_SCALE = [
 export const MOBILE_PRESS_POP = [
   ".sidebar-toggle-button.mod-raised",
   ".workspace-drawer-header-icon.mod-raised",
+  ".workspace-drawer-tab-menu",
   ".modal-close-button.mod-raised",
   ".modal-header-button.mod-raised",
   ".modal-setting-back-button.mod-raised",
@@ -179,3 +188,10 @@ export const HOST_DOM = [
 
 // 컴팩트 모드에서 호버 유리·기호가 커서 쪽으로 끌리는 거리 배율 (사용자 요청: 덜 움직이게)
 export const MAGNET_COMPACT = 0.6;
+
+// 좌우 패널 여닫기 움직임 시간(ms, Obsidian 약 0.25초). 그동안 화면 새로 맞추기를 미룬다 (requestRefresh)
+export const PANEL_ANIM_MS = 300;
+// 탭 줄 폭이 이만큼(ms) 그대로면 보기 헤더 버튼 수를 다시 정한다 (balanceTabs)
+export const FIT_SETTLE_MS = 150;
+// 시작한 뒤 이만큼(ms)은 미뤄도 되는 일(탭 렌즈 지도 미리 굽기)을 하지 않는다
+export const STARTUP_QUIET_MS = 5000;

@@ -1,10 +1,15 @@
 import type { MenuSnap } from "./menus";
 import type { WorkspaceItem, WorkspaceLeaf, WorkspaceMobileDrawer, WorkspaceSidedock } from "obsidian";
-import { Menu, Platform, setIcon, setTooltip } from "obsidian";
-import { tr, INJECTED, els, strs, isEl } from "./util";
+import { Menu, Platform, WorkspaceTabs, setIcon, setTooltip } from "obsidian";
+import { tr, INJECTED, els, strs, isEl, laidOut } from "./util";
 import { MENU_DROP, NAV_SEARCH_MAX, NAV_SEARCH_MIN, EASE } from "./constants";
 import { SegmentLens } from "./lens";
+import { holdTabs } from "./tab-hold";
 import type { GlassShelfPlugin } from "./host";
+
+// 탭 줄 올리기 움직임을 시작하기 전 기다림: 이보다 짧은 프레임이 두 번 이어지면 시작, 늦어도 NN_WAIT_MS 뒤 (nnTabRow)
+const NN_SMOOTH_MS = 24;
+const NN_WAIT_MS = 500;
 
 export const sidebarMethods = {
   // 좌우 패널 투명(아크릴)에서 패널 위 알약·버튼 밑 구멍 (사용자 요청): 알약 유리는 Obsidian 화면만 떠 와 창 뒤 아크릴을 비추지 못하므로,
@@ -474,16 +479,18 @@ export const sidebarMethods = {
     });
   },
 
-  // 탭 전환 효과 "목록"을 쓰는 패널 (CSS: .workspace-split.lg-tab-list, 태블릿은 서랍 .workspace-drawer.lg-tab-list, 사용자 요청). 휴대폰은 렌즈
+  // 탭 전환 효과 "목록"·"심플"을 쓰는 패널 (CSS: .workspace-split.lg-tab-list·lg-tab-plain, 태블릿은 서랍 .workspace-drawer). 패널마다 따로 고른다 (사용자 요청)
   markTabList(this: GlassShelfPlugin, split: WorkspaceItem | null, side: "left" | "right") {
     if (!split || !split.containerEl) return;
-    const st = this.settings;
-    split.containerEl.classList.toggle("lg-tab-list", st.tabAnim === "list" && !Platform.isPhone && (st.tabListSides === "both" || st.tabListSides === side));
+    split.containerEl.classList.toggle("lg-tab-list", this.tabAnimOf(side) === "list");
+    split.containerEl.classList.toggle("lg-tab-plain", this.tabPlainOf(side));
   },
 
   setupSidebar(this: GlassShelfPlugin, split: WorkspaceSidedock | WorkspaceMobileDrawer | null, side: "left" | "right") {
     if (!split || !split.containerEl) return;
     this.markTabList(split, side);
+    this.markTabWidget(split, side);
+    this.scFoldSync();
     // 패널을 위아래로 나눈 탭 묶음(안쪽 분할 포함)마다 ··· 을 단다. 오른쪽 패널 닫기는 맨 위 묶음에만
     const groups = split.containerEl.querySelectorAll<HTMLElement>(".workspace-tabs");
     groups.forEach((tabsEl: HTMLElement, i: number) => {
@@ -525,6 +532,8 @@ export const sidebarMethods = {
           lastW = w;
           this.navFoldCheck(tabsEl);
           this.navSearchSync(tabsEl);
+          // 접혀 있던 동안 미뤄 둔 위젯 탭 이름 자리도 다시 잰다
+          if (tabsEl.closest(".lg-tab-widget")) this.widgetTitle(tabsEl, this.activeLeafOf(tabsEl));
         });
         ro.observe(header);
         this.register(() => ro.disconnect());
@@ -533,11 +542,116 @@ export const sidebarMethods = {
     });
   },
 
+  // 패널 안 탭 묶음의 자리 (테마 .lg-sb-top 맨 위 줄, .lg-sb-last 맨 아래 줄, .lg-sb-l·.lg-sb-r 패널 왼쪽·오른쪽 끝). 패널 안을 좌우로 나눈 분할(Sidebar Columns 플러그인 등, 사용자 요청으로 호환)
+  // 안의 묶음도 테마가 자리를 알 수 있게 Obsidian 배치 나무를 따라간다: 위아래 분할은 위·아래 끝을 첫째·마지막 칸만, 왼쪽·오른쪽 끝은 모든 칸이 물려받는다.
+  // 좌우 분할은 반대로 왼쪽·오른쪽 끝을 첫째·마지막 칸만, 위·아래 끝은 모든 칸이 물려받는다.
+  // 패널 바로 아래 묶음만 보던 테마 규칙(:nth-child)은 분할 안 묶음을 맨 위·맨 아래로 보지 못했다
+  markSidePos(this: GlassShelfPlugin, split: WorkspaceItem) {
+    type Node = { children?: Node[]; direction?: string; containerEl?: HTMLElement };
+    const mark = (el: HTMLElement, cls: string, on: boolean) => {
+      if (el.classList.contains(cls) !== on) el.classList.toggle(cls, on);
+    };
+    const walk = (it: Node, top: boolean, last: boolean, l: boolean, r: boolean) => {
+      if (it instanceof WorkspaceTabs) {
+        const el = it.containerEl;
+        mark(el, "lg-sb-top", top);
+        mark(el, "lg-sb-last", last);
+        mark(el, "lg-sb-l", l);
+        mark(el, "lg-sb-r", r);
+        return;
+      }
+      const kids = it.children;
+      if (!kids) return;
+      const across = it.direction === "vertical";
+      // 접어서 자리를 비운 칸(scFoldSync .lg-sc-fold)은 빼고 왼쪽·오른쪽 끝을 센다: 남은 칸이 그 자리까지 차지한다
+      const open = kids.filter((c) => !(c.containerEl && c.containerEl.classList.contains("lg-sc-fold")));
+      kids.forEach((c, i) => {
+        const at = open.indexOf(c);
+        walk(c, top && (across || i === 0), last && (across || i === kids.length - 1), l && (!across || at === 0), r && (!across || at === open.length - 1));
+      });
+    };
+    walk(split, true, true, true, true);
+  },
+
+  // Sidebar Columns 플러그인의 접힌 칸 (사용자 요청: 접은 칸 자리를 옆 칸이 다 차지하고, 펼치기 버튼은 옆 칸 오른쪽 위 ··· 왼쪽에).
+  // 그 플러그인은 접은 칸을 32px 줄(.sidebar-columns-rail)로 남기고 그 안에 펼치기 버튼(.sidebar-columns-restore)을 둔다.
+  // 그 요소는 옮기지 않는다: 옆 칸 맨 위 묶음 머리 줄에 우리 버튼(.lg-sc-open)을 따로 달아 누르면 그 펼치기 버튼을 누르고,
+  // 접은 칸은 테마가 자리를 비운다(.lg-sc-fold, --lg-sc-w 는 그 플러그인이 정한 접힌 폭). 우리 버튼을 달았을 때만 .lg-sc-fold 를 붙이므로,
+  // 그 플러그인이 업데이트로 이름·구조를 바꾸면 아무것도 하지 않고 그 플러그인 원래 모습(접힌 줄)이 남는다
+  scFoldSync(this: GlassShelfPlugin) {
+    if (Platform.isMobile || this.unloaded) return;
+    const ws = this.app.workspace;
+    // 접고 펼치는 순간 바로 맞춘다: 크기 다시 재기(resize)는 한두 프레임 뒤에 와서, 펼친 칸 옆에 펼치기 버튼이 한 프레임 남아 깜빡였다 (사용자 지적).
+    // 감시 콜백은 그리기 전에 돈다. 우리가 붙이는 클래스로도 불리므로 그 플러그인의 접힘 표시가 바뀐 때만 다시 맞춘다
+    if (!this.scObs) {
+      const obs = new MutationObserver((recs) => {
+        const flip = recs.some((r) => isEl(r.target) && (r.oldValue || "").split(" ").includes("sidebar-columns-collapsed") !== r.target.classList.contains("sidebar-columns-collapsed"));
+        if (flip) this.scFoldSync();
+      });
+      this.scObs = obs;
+      this.register(() => {
+        obs.disconnect();
+        this.scObs = null;
+      });
+    }
+    for (const sd of [ws.leftSplit, ws.rightSplit]) {
+      const root = sd && sd.containerEl;
+      if (!root) continue;
+      // 좌우 분할의 칸마다 클래스를 본다 (같은 요소를 다시 걸어도 하나로 친다)
+      for (const c of els(root.querySelectorAll<HTMLElement>(".workspace-split.mod-vertical > :is(.workspace-tabs, .workspace-split)"))) {
+        this.scObs.observe(c, { attributes: true, attributeFilter: ["class"], attributeOldValue: true });
+      }
+      const keep = new Set<HTMLElement>();
+      const touched = new Set<HTMLElement>();
+      for (const col of els(root.querySelectorAll<HTMLElement>(".workspace-split.mod-vertical > .sidebar-columns-collapsed"))) {
+        const restore = col.querySelector<HTMLElement>(".sidebar-columns-rail .sidebar-columns-restore");
+        // 옆 칸: 뒤쪽에서 먼저, 없으면 앞쪽에서 접히지 않은 칸
+        const sibs = els(col.parentElement ? col.parentElement.children : []).filter((c) => c.matches(".workspace-tabs, .workspace-split"));
+        const at = sibs.indexOf(col);
+        const open = (c: HTMLElement) => !c.classList.contains("sidebar-columns-collapsed");
+        const host = sibs.slice(at + 1).find(open) || sibs.slice(0, at).reverse().find(open) || null;
+        const group = host && (host.matches(".workspace-tabs") ? host : host.querySelector<HTMLElement>(".workspace-tabs.lg-sb-top") || host.querySelector<HTMLElement>(".workspace-tabs"));
+        const header = group && group.querySelector<HTMLElement>(":scope > .workspace-tab-header-container");
+        const ok = !!restore && !!header;
+        if (col.classList.contains("lg-sc-fold") !== ok) col.classList.toggle("lg-sc-fold", ok);
+        if (!ok || !header || !host || !group) continue;
+        // 접힌 폭은 그 플러그인이 정한 값(지금 32px)을 그대로 재서 그만큼 자리를 비운다
+        const w = `${col.offsetWidth}px`;
+        if (col.style.getPropertyValue("--lg-sc-w") !== w) col.style.setProperty("--lg-sc-w", w);
+        let btn = els(header.querySelectorAll<HTMLElement>(":scope > .lg-sc-open")).find((b) => b.lgScFor === col) || null;
+        if (!btn) {
+          const icon = sibs.indexOf(host) > at ? "panel-left-open" : "panel-right-open";
+          btn = this.makeButton("lg-sc-open", icon, tr("칸 펼치기", "Expand column"), (_e, el: HTMLElement) => {
+            const c = el.lgScFor;
+            const r = c && c.querySelector<HTMLElement>(".sidebar-columns-rail .sidebar-columns-restore");
+            if (r) r.click();
+          });
+          btn.lgScFor = col;
+          header.insertBefore(btn, header.querySelector<HTMLElement>(":scope > .lg-nav-more"));
+          touched.add(group);
+        }
+        keep.add(btn);
+      }
+      for (const b of els(root.querySelectorAll<HTMLElement>(".lg-sc-open"))) {
+        if (keep.has(b)) continue;
+        const g = b.closest<HTMLElement>(".workspace-tabs");
+        b.remove();
+        if (g) touched.add(g);
+      }
+      for (const c of els(root.querySelectorAll<HTMLElement>(".lg-sc-fold"))) {
+        if (!c.classList.contains("sidebar-columns-collapsed")) c.classList.remove("lg-sc-fold");
+      }
+      // 칸 자리가 바뀌었으니 묶음 자리 표시를 다시 하고, 버튼이 생기고 사라진 머리 줄은 가운데 맞춤을 다시 잰다
+      this.markSidePos(sd);
+      touched.forEach((g) => this.balanceSide(g));
+    }
+  },
+
   // 넓게 모드에서 버튼 줄이 탭 줄 폭에 다 들어가지 않으면 줄을 숨기고 ··· 하나로 묶는다 (사용자 요청: 패널을 줄이거나 창이 작아질 때).
   // ··· 은 보기의 버튼을 모두 메뉴로 보인다. 잠깐 펴서 버튼 줄에 필요한 폭과 받은 폭을 잰다(그리기 전이라 화면에는 보이지 않는다)
-  // 넓게 모드처럼 버튼 줄을 펼치는 탭 묶음: 탭 줄 넓게 설정이거나, 목록 방식 패널 (목록은 넓게의 첫 줄 버튼을 그대로 쓴다)
+  // 넓게 모드처럼 버튼 줄을 펼치는 탭 묶음: 탭 줄 넓게 설정이거나, 목록·위젯 방식 패널 (둘 다 넓게의 첫 줄 버튼을 그대로 쓴다)
   tabWideOf(this: GlassShelfPlugin, tabsEl: HTMLElement) {
-    return tabsEl.ownerDocument.body.classList.contains("lg-tab-wide") || !!tabsEl.closest(".lg-tab-list");
+    return tabsEl.ownerDocument.body.classList.contains("lg-tab-wide") || !!tabsEl.closest(".lg-tab-list, .lg-tab-widget");
   },
 
   navFoldCheck(this: GlassShelfPlugin, tabsEl: HTMLElement) {
@@ -553,7 +667,7 @@ export const sidebarMethods = {
     // 펼 때 사라질 ··· 의 자리는 펴기 전에 잰다
     const moreRect = was && more ? more.getBoundingClientRect() : null;
     if (was) tabsEl.classList.remove("lg-nav-fold");
-    if (!row.offsetParent) {
+    if (!laidOut(row)) {
       if (was) tabsEl.classList.add("lg-nav-fold");
       return;
     }
@@ -641,7 +755,7 @@ export const sidebarMethods = {
             this.renderNavRow(tabsEl);
           }, 0);
         });
-        root.querySelectorAll<HTMLElement>(":scope > .nav-header, :scope > .search-row").forEach((el: HTMLElement) =>
+        root.querySelectorAll<HTMLElement>(":scope > .nav-header, :scope > .search-row, :scope > .view-content > .search-row").forEach((el: HTMLElement) =>
           obs.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "aria-label", "style"] })
         );
         tabsEl.lgNavObs = obs;
@@ -660,7 +774,8 @@ export const sidebarMethods = {
     if (row.lgNavKey !== key || row.lgNavLeaf !== leaf) {
       // 보기가 바뀌어 버튼이 바뀔 때: 처음 그릴 때가 아니면 옛 버튼은 가운데로 줄어들며 자리를 거둬들이고, 새 버튼은 가운데서 퍼져 나온다
       // (편집창 뒤로·앞으로 버튼과 같은 방식, 사용자 요청). 처음 그릴 때는 바로 그린다
-      const animate = row.lgNavKey != null && row.isConnected && row.offsetParent !== null;
+      // 버튼 없는 보기에서 와서 버튼 줄이 숨어 있었어도(.lg-nav-none) 새 버튼은 퍼져 나온다 (사용자 지적: 나가는 링크 → 개요에서 버튼이 그냥 나타났다)
+      const animate = row.lgNavKey != null && row.isConnected && (row.offsetParent !== null || (row.classList.contains("lg-nav-none") && laidOut(tabsEl)));
       row.lgNavKey = key;
       row.lgNavLeaf = leaf;
       // 알약(.lg-nav-run)이 통째로 사라지거나 새로 생길 때는 알약째 움직인다. 안의 버튼만 움직이면 알약이 먼저 접혔다가 사라졌다 (사용자 지적)
@@ -671,7 +786,7 @@ export const sidebarMethods = {
       const pillEnter = animate && oldRun === 0 && newRun > 0;
       const olds = els(row.querySelectorAll<HTMLElement>(".lg-nav-btn:not(.lg-nav-leaving)"));
       // 자리는 모두 먼저 잰다: 하나를 띄우면 나머지가 당겨져, 차례로 재면 모두 첫 자리에 겹쳤다
-      if (animate) olds.forEach((old) => this.navBtnMeasure(old));
+      if (animate) this.navBtnMeasure(olds);
       if (pillLeave) this.navPillPin(run);
       // 원형 버튼 묶음도 다 비면 크기를 고정한다. 높이가 0으로 줄어 사라지는 버튼이 아래로 밀렸다 (사용자 지적)
       const restEmpty = animate && rest.querySelector<HTMLElement>(":scope > .lg-nav-btn:not(.lg-nav-leaving)") && !kinds.some((k) => k !== "run");
@@ -693,7 +808,7 @@ export const sidebarMethods = {
         if (entering) entering.push(p);
         p.addEventListener("mousedown", (e) => {
           e.stopPropagation();
-          p.lgWasOpen = !!(p.lgSrc && p.lgSrc.classList.contains("has-active-menu"));
+          p.lgWasOpen = p.classList.contains("has-active-menu") || !!(p.lgSrc && p.lgSrc.classList.contains("has-active-menu"));
           this.tellMenus(p, "mousedown");
         });
         p.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -775,6 +890,13 @@ export const sidebarMethods = {
       row.classList.toggle("lg-nav-none", buttons.length === 0);
       tabsEl.classList.toggle("lg-nav-two", buttons.length > 0);
     }
+    // 새 버튼에 굴절을 바로 건다(refractNow): 버튼 줄이 다시 보이게 된 다음이어야 크기를 잴 수 있다
+    if (entering) {
+      this.refractNow(run);
+      entering.forEach((p) => this.refractNow(p));
+    }
+    this.nnTabRow(tabsEl, leaf);
+    this.widgetSync(tabsEl, leaf);
     // 탭이 하나뿐인 묶음 (CSS: .workspace-tabs.lg-one). 테마가 :has(… :only-child) 로 보던 것을 대신한다.
     // 목록 방식 패널은 탭이 하나여도 목록으로 두고(lg-one 없음), 목록 높이를 정할 탭 수(--lg-tab-n)를 알린다
     const inner = header.querySelector<HTMLElement>(":scope > .workspace-tab-header-container-inner");
@@ -807,6 +929,8 @@ export const sidebarMethods = {
     const leaf = this.activeLeafOf(tabsEl);
     const root = leaf && leaf.view ? leaf.view.containerEl : null;
     const cur = tabsEl.lgSearchIn || null;
+    // 접힌 패널에서는 남는 폭이 0으로 재져 넓혀 둔 검색 칸을 거둬 버렸다. 잴 수 있을 때까지 그대로 둔다
+    if (row && !laidOut(row)) return !!cur;
     const ok = row && root && !this.unloaded && this.tabWideOf(tabsEl) && !tabsEl.classList.contains("lg-nav-fold");
     const p = ok
       ? els(row.querySelectorAll<HTMLElement>(".lg-nav-btn:not(.lg-nav-leaving)")).find(
@@ -908,17 +1032,127 @@ export const sidebarMethods = {
   // 사라지는 버튼은 원래 자리 그대로 띄워(배치에서 빼) 새 버튼이 처음부터 제자리에 놓이게 한다 (CSS: .lg-nav-leaving).
   // 부모(알약 .lg-nav-run 또는 원형 버튼 묶음)는 바꾸지 않는다: 원형 버튼의 유리는 부모 기준 규칙이라 옮기면 사라진다.
   // 띄우는 기준은 위치 기준 요소(offsetParent)
-  navBtnMeasure(this: GlassShelfPlugin, p: HTMLElement) {
-    const cb = p.offsetParent;
-    if (!cb) return;
-    const cr = cb.getBoundingClientRect();
-    const br = p.getBoundingClientRect();
-    p.setCssProps({ "--lg-gx": `${br.left - cr.left - cb.clientLeft}px`, "--lg-gy": `${br.top - cr.top - cb.clientTop}px`, "--lg-gw": `${br.width}px`, "--lg-gh": `${br.height}px` });
-    p.lgMeasured = true;
+  // 모두 잰 다음에 쓴다: 번갈아 하면 버튼마다 배치를 다시 계산한다
+  navBtnMeasure(this: GlassShelfPlugin, btns: HTMLElement[]) {
+    const at = btns.map((p) => {
+      const cb = p.offsetParent;
+      if (!cb) return null;
+      const cr = cb.getBoundingClientRect();
+      const br = p.getBoundingClientRect();
+      return { "--lg-gx": `${br.left - cr.left - cb.clientLeft}px`, "--lg-gy": `${br.top - cr.top - cb.clientTop}px`, "--lg-gw": `${br.width}px`, "--lg-gh": `${br.height}px` };
+    });
+    btns.forEach((p, i) => {
+      if (!at[i]) return;
+      p.setCssProps(at[i]);
+      p.lgMeasured = true;
+    });
   },
 
   // 둘째 줄이 빠질 때 내용이 올라오는 움직임: 헤더는 내용 위에 떠 있고 내용은 탭 줄 높이(--header-height)만큼 내려 두므로,
   // 그 값을 옛 높이에서 새 높이로 프레임마다 줄인다. 그동안 헤더 자체는 새 높이로 묶어 탭 알약이 움직이지 않게 한다
+  // Notebook Navigator(사용자 설치)가 보이는 맨 위 묶음: 넓게 모드에서 첫 줄(버튼 줄)이 비므로 탭 알약을 첫 줄(패널 접기 버튼 옆)로 올리고
+  // 머리 줄을 한 줄로 줄인다 (사용자 요청, 테마 .lg-nn-one). 오갈 때 탭 알약은 옛 자리에서 새 자리로 미끄러지고, 내용 칸도 함께 미끄러진다
+  nnTabRow(this: GlassShelfPlugin, tabsEl: HTMLElement, leaf: WorkspaceLeaf | null) {
+    const nn = !!leaf && !!leaf.view && leaf.view.getViewType() === "notebook-navigator";
+    // 이 묶음에 Notebook Navigator 가 보이는지(테마 .lg-nn: 목록 칸 위쪽 사라지기 마스크를 끈다), 패널에 하나라도 보이는지(.lg-nn-shown: 보관함 줄 버튼을 흰 유리로)
+    tabsEl.classList.toggle("lg-nn", nn);
+    // 사이드바에 Notebook Navigator 가 보이는지가 바뀌면 편집창 툴바 색(폴더 색 탭 줄)을 다시 칠한다: 사이드바 탭만 바꾸면 편집창 갱신이
+    // 돌지 않아, 다른 탭으로 옮겨도 툴바가 Notebook Navigator 색 그대로였다가 탭을 한 번 더 눌러야 바뀌었다 (사용자 지적)
+    const shown = this.nnShown();
+    if (this.nnWasShown !== shown) {
+      this.nnWasShown = shown;
+      this.requestRefresh();
+    }
+    const split = tabsEl.closest<HTMLElement>(".workspace-split");
+    if (split) split.classList.toggle("lg-nn-shown", !!split.querySelector(":scope > .workspace-tabs.lg-nn"));
+    // 위젯 방식은 탭 줄을 숨기므로 올릴 알약이 없다. 목록 방식은 탭 목록이라 알약처럼 첫 줄 한 칸에 넣으면 목록이 사라졌다 (사용자 지적):
+    // 대신 빈 버튼 줄을 숨기고 목록을 그만큼 올린다(테마 .lg-nn-list, 사용자 요청). 오가는 움직임은 같다
+    const list = !!tabsEl.closest(".lg-tab-list");
+    const want = nn && tabsEl.classList.contains("mod-top") && (list || (this.tabWideOf(tabsEl) && !tabsEl.closest(".lg-tab-widget")));
+    const cls = list ? "lg-nn-list" : "lg-nn-one";
+    tabsEl.classList.remove(list ? "lg-nn-one" : "lg-nn-list");
+    if (tabsEl.classList.contains(cls) === want) return;
+    const header = tabsEl.querySelector<HTMLElement>(":scope > .workspace-tab-header-container");
+    const inner = header && header.querySelector<HTMLElement>(":scope > .workspace-tab-header-container-inner");
+    if (!header || !inner || header.offsetParent === null) {
+      tabsEl.classList.toggle(cls, want);
+      return;
+    }
+    const h0 = header.offsetHeight;
+    const r0 = inner.getBoundingClientRect();
+    // 옛 보기의 버튼이 사라지는 중이면 버튼 줄을 지금 자리에 띄워 둔다(.lg-nav-row-out): 탭 알약이 첫 줄을 차지하며 버튼 줄이 좁게 눌려
+    // 제자리에서 줄어들어야 할 버튼들이 한곳으로 몰려 사라졌다 (사용자 지적). 버튼이 다 줄어든 뒤(renderNavRow 의 260ms) 거둔다
+    const row = header.querySelector<HTMLElement>(":scope > .lg-nav-row");
+    const cb = row && row.offsetParent;
+    if (want && !list && row && cb && !row.classList.contains("lg-nav-row-out") && row.querySelector(".lg-nav-leaving")) {
+      const rr = row.getBoundingClientRect();
+      const cr = cb.getBoundingClientRect();
+      row.setCssProps({ "--lg-rx": `${rr.left - cr.left - cb.clientLeft}px`, "--lg-ry": `${rr.top - cr.top - cb.clientTop}px`, "--lg-rw": `${rr.width}px` });
+      row.classList.add("lg-nav-row-out");
+      // 거둘 때 버튼이 없으면 숨김(.lg-nav-none)을 같은 때 건다: 따로 걸면 빈 버튼 줄이 한 프레임 자리를 차지해 탭 알약이 줄었다 늘었다 했다 (사용자 지적)
+      window.setTimeout(() => {
+        if (!row.isConnected || !row.classList.contains("lg-nav-row-out") || row.querySelector(".lg-nav-leaving")) return;
+        row.classList.toggle("lg-nav-none", !row.querySelector(".lg-nav-btn"));
+        row.classList.remove("lg-nav-row-out");
+      }, 260);
+    }
+    // 목록 밑 구역 제목(고른 탭 이름)도 목록과 함께 옮긴다 (사용자 지적: 제자리로 바로 튀었다)
+    const sec = list ? header.querySelector<HTMLElement>(":scope > .lg-list-section") : null;
+    const s0 = sec ? sec.getBoundingClientRect() : null;
+    tabsEl.classList.toggle(cls, want);
+    const r1 = inner.getBoundingClientRect();
+    // 천천히 시작하는 부분을 줄인 곡선 (사용자 요청: EASE.move 0.65 → 0.3)
+    const opt: KeyframeAnimationOptions = { duration: 240, easing: EASE.settle };
+    const anims: Animation[] = [];
+    const run = (el: HTMLElement, kf: Keyframe[]) => {
+      if (el.lgNnAnim) el.lgNnAnim.cancel();
+      el.lgNnAnim = el.animate(kf, opt);
+      anims.push(el.lgNnAnim);
+    };
+    // 자리만 옮긴다. 폭(flex-basis·max-width)까지 움직이면 줄바꿈 배치가 흔들려 알약과 옆 버튼이 잠깐 다른 줄로 튀었다 (측정)
+    const from: Keyframe = { transform: `translate(${(r0.left - r1.left).toFixed(1)}px, ${(r0.top - r1.top).toFixed(1)}px)` };
+    const to: Keyframe = { transform: "none" };
+    // 목록은 패널 접기 버튼 옆으로 올라가며 그만큼 짧아지고, 내려오며 다시 길어진다 (사용자 요청). 짧아질 때는 바깥 여백을 음수에서 0 으로
+    // (늘어난 만큼 접기 버튼 밑으로 덮였다 줄어든다), 길어질 때는 접기 버튼 쪽 안쪽 여백을 줄여 간다(목록 상자는 이미 한 줄 전체 폭)
+    const dw = r1.width - r0.width;
+    if (list && Math.abs(dw) > 0.5) {
+      if (dw < 0) {
+        from.marginInlineEnd = `${dw.toFixed(1)}px`;
+        to.marginInlineEnd = "0px";
+      } else {
+        const right = !!tabsEl.closest(".mod-right-split");
+        const pad = right ? "paddingInlineStart" : "paddingInlineEnd";
+        from[pad] = `${dw.toFixed(1)}px`;
+        to[pad] = "0px";
+        if (right) from.transform = `translate(0px, ${(r0.top - r1.top).toFixed(1)}px)`;
+      }
+    }
+    run(inner, [from, to]);
+    if (sec && s0) {
+      const s1 = sec.getBoundingClientRect();
+      if (Math.abs(s0.top - s1.top) > 0.5) run(sec, [{ transform: `translateY(${(s0.top - s1.top).toFixed(1)}px)` }, { transform: "none" }]);
+    }
+    // 머리 줄 높이(--header-height)는 한 번에 바꾸고, 그 아래 내용 칸은 옛 높이 차이만큼에서 제자리로 위치만 미끄러진다(transform).
+    // 높이를 매 프레임 바꾸면 그 높이를 따르는 Notebook Navigator 화면 전체를 매 프레임 다시 배치해 끊겼다 (사용자 지적, 측정: 프레임 최대 83ms)
+    const dh = h0 - header.offsetHeight;
+    const cont = tabsEl.querySelector<HTMLElement>(":scope > .workspace-tab-container");
+    if (cont && Math.abs(dh) > 0.5) run(cont, [{ transform: `translateY(${dh.toFixed(1)}px)` }, { transform: "none" }]);
+    // 화면이 고르게 그려질 때까지 기다렸다 시작한다: 새 보기(Notebook Navigator)를 그리는 동안 프레임이 길어(측정: 약 70~110ms 가 두세 번)
+    // 그동안 시간만 흘러 천천히 시작하는 앞부분이 보이지 않고 중간에 튀었다 (사용자 지적). 그동안은 처음 자리에 멈춰 두고,
+    // 짧은 프레임이 두 번 이어지면(NN_SMOOTH_MS) 움직이기 시작한다. 늦어도 NN_WAIT_MS 뒤에는 시작한다
+    anims.forEach((a) => a.pause());
+    const t0 = window.performance.now();
+    let last = t0;
+    let calm = 0;
+    const wait = (now: number) => {
+      calm = now - last < NN_SMOOTH_MS ? calm + 1 : 0;
+      last = now;
+      if (calm >= 2 || now - t0 > NN_WAIT_MS) anims.forEach((a) => a.playState === "paused" && a.play());
+      else window.requestAnimationFrame(wait);
+    };
+    window.requestAnimationFrame(wait);
+  },
+
   navRowCollapse(this: GlassShelfPlugin, tabsEl: HTMLElement, header: HTMLElement, h0: number) {
     if (tabsEl.lgCollapseEnd) tabsEl.lgCollapseEnd();
     const h1 = header.offsetHeight;
@@ -987,13 +1221,10 @@ export const sidebarMethods = {
   },
 
   navBtnEnter(this: GlassShelfPlugin, p: HTMLElement) {
-    p.animate(
-      [
-        { transform: "scale(0.4)", opacity: 0 },
-        { transform: "scale(1)", opacity: 1 },
-      ],
-      { duration: 240, easing: EASE.settle }
-    );
+    p.animate([{ transform: "scale(0.4)" }, { transform: "scale(1)" }], { duration: 240, easing: EASE.settle });
+    // 투명도는 앞 30% 동안만 따로 건다: 투명도가 걸린 동안은 그 요소가 뒤 흐림의 경계가 되어 유리(::after)의 흐림·굴절이 뒤를 보지 못해,
+    // 커지는 내내 굴절 없이 보이다가 끝나야 붙었다 (사용자 지적). 짧은 투명도 움직임이 끝나면 바로 비친다
+    p.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 240 * 0.3 });
   },
 
   // 버튼 종류: "menu" = 누르면 메뉴가 뜬다, "toggle" = 켜고 끈다(모두 접기·펼치기 포함, 사용자 요청), "run" = 눌러서 실행
@@ -1024,15 +1255,18 @@ export const sidebarMethods = {
       header.insertBefore(sp, inner);
     }
     // 패널 탭 알약의 링 그림자 층 (테마 .lg-ptab-ring). 알약은 가로로 스크롤되어 제 ::before 에 그리면 같이 밀리고 잘린다:
-    // 알약 바로 앞 형제로 두고 테마가 앵커 위치로 알약에 겹친다 (앞에 있어야 알약 유리 아래에 그려진다)
+    // 알약 바로 앞 형제로 두고 테마가 앵커 위치로 알약에 겹친다 (테마가 z-index 1 로 알약 유리 위에 올린다)
     if (!header.querySelector(":scope > .lg-ptab-ring")) header.insertBefore(createDiv({ cls: ["lg-ptab-ring", INJECTED] }), inner);
-    const gap = parseFloat(getComputedStyle(header).columnGap) || 0;
+    // 접힌 패널에서는 양옆 버튼이 폭 0이라 가운데 맞춤이 틀어진다. 다시 보이면 크기 감시가 다시 맞춘다
+    if (!laidOut(header)) return;
+    // 머리 줄의 계산된 스타일은 한 번만 읽는다 (간격·안쪽 여백)
+    const cs = getComputedStyle(header);
+    const gap = parseFloat(cs.columnGap) || 0;
     const kids = els(header.children).filter(
       (c) => c !== sp && c !== inner && !c.classList.contains("lg-seg-indicator") && c.getClientRects().length && getComputedStyle(c).position !== "absolute"
     );
     // 머리 줄 안쪽 여백(창 제어 자리 등)도 양옆 고정 자리로 셈해, 패널 전체 기준으로 가운데 둔다.
     // 왼쪽 패널은 리본이 패널 왼쪽에 붙어 있으므로 리본까지 포함한 폭의 가운데에 둔다
-    const cs = getComputedStyle(header);
     let L = parseFloat(cs.paddingLeft) || 0;
     let R = parseFloat(cs.paddingRight) || 0;
     if (header.closest<HTMLElement>(".mod-left-split")) {
@@ -1069,7 +1303,8 @@ export const sidebarMethods = {
     const items = els(root.querySelectorAll<HTMLElement>(":scope > .nav-header .nav-buttons-container > .clickable-icon")).filter(
       (b) => b.style.display !== "none"
     );
-    const searchSettings = root.querySelector<HTMLElement>(":scope > .search-row > .clickable-icon");
+    // 검색 줄은 Obsidian 1.16.2 부터 .view-content 안에 있고, 버튼은 검색 옵션 판 대신 보기의 추가 옵션 메뉴를 연다 (openViewMore)
+    const searchSettings = root.querySelector<HTMLElement>(":is(:scope, :scope > .view-content) > .search-row > .clickable-icon");
     if (searchSettings) items.push(searchSettings);
     return items;
   },
@@ -1090,6 +1325,8 @@ export const sidebarMethods = {
   openNavMenu(this: GlassShelfPlugin, tabsEl: HTMLElement, anchor: HTMLElement) {
     const leaf = this.activeLeafOf(tabsEl);
     const buttons = this.navItemsOf(leaf);
+    // 버튼이 추가 옵션 하나뿐이면(검색 탭) 한 단계 더 거치지 않고 그 메뉴를 바로 연다
+    if (buttons.length === 1 && this.openViewMore(buttons[0], anchor)) return;
     // 메뉴를 여는 버튼(정렬 등)은 그 메뉴를 보이지 않게 열어 항목을 읽어 둔 뒤 하위 메뉴로 단다 (사용자 요청:
     // 누르면 부모 메뉴가 닫히고 하위 메뉴 화살표도 없었다). 읽는 동안 메뉴는 아직 열지 않는다
     if (!anchor.lgNavSnap) {
@@ -1164,6 +1401,7 @@ export const sidebarMethods = {
     const lens = new SegmentLens(opts, list, this);
     // 모바일 서랍 보기 전환은 렌즈가 위아래로 커지지 않는다 (사용자 요청)
     lens.keepH = true;
+    if (Platform.isPhone) this.register(holdTabs(list, lens));
     // 렌즈 크기별 굴절 지도를 쉬는 틈에 미리 굽는다: 굽지 않으면 첫 전환 동안 매 프레임 그 자리에서 구워 첫 전환만 느렸다
     // (사용자 지적: 처음만 느리고 그다음부터 빠르다). 패널 탭 렌즈와 같다 (watchTabs).
     // 닫힌 서랍은 숨겨져(display: none) 탭 크기가 0 이라 못 재므로, 목록 크기가 생기거나 바뀔 때마다 부른다 (같은 크기는 한 번만 굽는다)
@@ -1218,12 +1456,22 @@ export const sidebarMethods = {
       const list = bar
         ? els(bar.querySelectorAll<HTMLElement>(":scope > .clickable-icon")).filter((b) => b.style.display !== "none" && !b.classList.contains("is-hidden"))
         : [];
-      const searchSettings = content.querySelector<HTMLElement>('.workspace-leaf-content[data-type="search"] > .search-row > .clickable-icon');
+      const searchSettings = content.querySelector<HTMLElement>('.workspace-leaf-content[data-type="search"] .search-row > .clickable-icon');
       if (searchSettings) list.push(searchSettings);
       return list;
     };
-    const sync = () => btn.toggle(buttons().length > 0);
+    const side: "left" | "right" = drawer === this.app.workspace.leftSplit ? "left" : "right";
+    // 태블릿은 보기가 둘 이상이면 아래 칸 고르기(drawer-split.ts)가 있어 늘 보인다
+    const kids = () => ((drawer as unknown as { children?: unknown[] }).children || []).length;
+    const sync = () => {
+      btn.toggle(buttons().length > 0 || (this.drawerSplitOn() && kids() > 1));
+      if (drawer) this.phoneMoreSync(drawer);
+    };
     sync();
+    this.register(() => {
+      c.classList.remove("lg-no-more");
+      if (drawer) drawer.lgMoreView = null;
+    });
     btn.addEventListener("click", (e: MouseEvent) => {
       // 이 버튼의 메뉴가 열려 있으면 닫기만 한다. 터치의 누름은 버튼 안이라 Obsidian 이 메뉴를 닫지 않고,
       // 그대로 새 메뉴를 열면 열린 메뉴 위에 하위 메뉴처럼 떠 왼쪽 위 기준으로 커지고 줄었다
@@ -1234,7 +1482,7 @@ export const sidebarMethods = {
       // 다른 메뉴가 열려 있으면 먼저 닫는다
       if (btn.ownerDocument.querySelector<HTMLElement>(".menu:not(.lg-menu-ghost)")) this.tellMenus(btn, "mousedown");
       const list = buttons();
-      if (!list.length) return;
+      if (!list.length && !(this.drawerSplitOn() && kids() > 1)) return;
       const menu = new Menu();
       for (const b of list) {
         const svg = b.querySelector<HTMLElement>("svg");
@@ -1247,6 +1495,7 @@ export const sidebarMethods = {
           item.onClick(() => window.setTimeout(() => b.isConnected && b.click(), 0));
         });
       }
+      if (drawer) this.drawerSplitMenu(menu, drawer, side);
       // 데스크톱 ··· 처럼 버튼에 붙여 연다: 오른쪽 끝을 버튼 오른쪽 끝에 맞춰 왼쪽으로 펼친다.
       // 버튼이 화면 아래쪽(보관함 줄)이면 버튼 위로 연다. Obsidian 은 메뉴가 아래로 넘치면 y 위로 올려 둔다
       const r = btn.getBoundingClientRect();
@@ -1284,7 +1533,11 @@ export const sidebarMethods = {
     // 알약이 한쪽으로 치우치던 것
     const win = header.ownerDocument.defaultView || window;
     let rb = 0;
+    let bakeT = 0;
     const ro = new win.ResizeObserver(() => {
+      // 폭이 바뀌었거나 닫혀 있던 패널이 열리면 새 크기의 렌즈 지도를 미리 굽는다 (멈춘 뒤 한 번). 예전엔 다음 탭 전환 도중에 구웠다
+      win.clearTimeout(bakeT);
+      bakeT = win.setTimeout(() => !this.unloaded && header.isConnected && lens.prebakeAll(), 300);
       if (rb) return;
       rb = win.requestAnimationFrame(() => {
         rb = 0;
@@ -1298,7 +1551,9 @@ export const sidebarMethods = {
 
     const obs = new MutationObserver(() => {
       const cur = current();
-      if (cur && last && cur !== last && last.isConnected && inner.children.length > 1) lens.moveTo(last, cur);
+      // 위젯 패널에서 탭 줄을 띄우지 않았으면 렌즈는 보이지 않는다: 옮기지 않는다 (트레이스: 카드 넘기기 첫머리에 26ms)
+      const hiddenBar = !!tabsEl.closest(".lg-tab-widget") && !tabsEl.classList.contains("lg-wg-open");
+      if (cur && last && cur !== last && last.isConnected && inner.children.length > 1 && !hiddenBar) lens.moveTo(last, cur);
       if (cur !== last) this.updateNavMore(tabsEl);
       else {
         this.renderNavRow(tabsEl); // 탭이 생기거나 사라졌을 때 (lg-one)

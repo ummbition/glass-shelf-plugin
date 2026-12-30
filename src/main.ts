@@ -13,6 +13,11 @@ import { foldersMethods } from "./folders";
 import { sidebarMethods } from "./sidebar";
 import { tabsMethods } from "./tabs";
 import { webMethods } from "./web";
+import { vaultClearMethods } from "./vault-clear";
+import { widgetMethods } from "./widget";
+import { drawerSplitMethods } from "./drawer-split";
+import { phoneRowMenuMethods } from "./phone-row-menu";
+import { widgetTabletMethods } from "./widget-tablet";
 
 // 인스턴스 타입이 GlassShelfPlugin(host.ts)인 Obsidian 플러그인. 메서드 묶음은 아래에서 prototype 에 붙인다
 const Base = ObsidianPlugin as unknown as abstract new (app: App, manifest: PluginManifest) => GlassShelfPlugin;
@@ -35,4 +40,4 @@ export default class GlassShelfCompanion extends Base {
 }
 
 // 기능별 메서드 묶음을 붙인다 (각 파일의 메서드는 this 가 이 플러그인이다)
-Object.assign(GlassShelfCompanion.prototype, coreMethods, eventsMethods, eventsPressMethods, eventsMenusMethods, pressMethods, kanbanMethods, menusMethods, morphMethods, foldersMethods, sidebarMethods, tabsMethods, webMethods);
+Object.assign(GlassShelfCompanion.prototype, coreMethods, eventsMethods, eventsPressMethods, eventsMenusMethods, pressMethods, kanbanMethods, menusMethods, morphMethods, foldersMethods, sidebarMethods, tabsMethods, webMethods, vaultClearMethods, widgetMethods, drawerSplitMethods, phoneRowMenuMethods, widgetTabletMethods);

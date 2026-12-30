@@ -1,5 +1,5 @@
 import type { ItemView } from "obsidian";
-import { INJECTED, els, isEl, newEl } from "./util";
+import { INJECTED, els, isEl, newEl, laidOut } from "./util";
 import { NAV_SEARCH_MAX, NAV_SEARCH_MIN, EASE, RIPPLE_K, RIPPLE_HOLD, MINI_EASE, KB_GROUP_ICONS, KB_LANE_MS } from "./constants";
 import { PRESS_WHITE, PRESS_IMG } from "./refract";
 import type { GlassShelfPlugin } from "./host";
@@ -156,6 +156,8 @@ export const kanbanMethods = {
     let on = !!(row && btn && btn.classList.contains("is-active") && row.style.display !== "none");
     const bar = btn && btn.closest<HTMLElement>(".bases-toolbar");
     const item = btn && btn.parentElement;
+    // 숨은 보기는 툴바 폭이 0이라 검색 칸을 원래 자리로 돌려보냈다. 다시 보이면 크기 감시가 다시 잰다
+    if (on && bar && !laidOut(bar)) return;
     if (on && bar && item) {
       // 검색 칸을 뺀 툴바 칸들의 배치 폭 + 사이 간격을 빼고 남는 폭 (넓어지는 중인 검색 칸 폭에 흔들리지 않는다)
       const gap = parseFloat(getComputedStyle(bar).columnGap) || 0;
@@ -220,12 +222,15 @@ export const kanbanMethods = {
       // 유리 층만 키우면 테두리만 따로 부풀어 보였다 (사용자 지적). 누를 때 작아지는 transform 과 겹치지 않게 scale 속성으로 건다
       const bw = btn.offsetWidth;
       const k = (1 + Math.min(0.1, 8 / Math.max(bw, h, 1))).toFixed(3);
-      btn.animate(
-        [
-          { offset: 0.34, scale: k },
-          { offset: 0.46, scale: k },
-        ],
-        { duration: 600, easing: EASE.press }
+      this.holdable(
+        btn.animate(
+          [
+            { offset: 0.34, scale: k },
+            { offset: 0.46, scale: k },
+          ],
+          { duration: 600, easing: EASE.press }
+        ),
+        [0.34, 0.46]
       );
       const wrap = newEl(doc, "span");
       wrap.className = "lg-ripple";
@@ -393,14 +398,14 @@ export const kanbanMethods = {
       const peak = { scale: k, backgroundColor: PRESS_WHITE, backgroundImage: PRESS_IMG };
       const accent = win.getComputedStyle(btn).backgroundColor;
       const t0 = win.performance.now();
-      btn.animate([{ offset: 0.34, ...peak }, { offset: 0.46, ...peak }], opt);
+      this.holdable(btn.animate([{ offset: 0.34, ...peak }, { offset: 0.46, ...peak }], opt), [0.34, 0.46]);
       const lane = btn.closest<HTMLElement>(".kanban-plugin__lane");
       if (!lane) return;
       const obs = new win.MutationObserver(() => {
         const box = lane.querySelector<HTMLElement>(".kanban-plugin__item-form .kanban-plugin__item-input-wrapper");
         if (!box) return;
         obs.disconnect();
-        const a = box.animate([{ offset: 0, backgroundColor: accent, backgroundImage: "none" }, { offset: 0.34, ...peak }, { offset: 0.46, ...peak }], opt);
+        const a = this.holdable(box.animate([{ offset: 0, backgroundColor: accent, backgroundImage: "none" }, { offset: 0.34, ...peak }, { offset: 0.46, ...peak }], opt), [0.34, 0.46]);
         a.currentTime = Math.min(win.performance.now() - t0, opt.duration);
       });
       obs.observe(lane, { childList: true, subtree: true });

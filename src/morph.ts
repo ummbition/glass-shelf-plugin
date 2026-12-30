@@ -20,6 +20,14 @@ export interface MorphKid {
   layout?: boolean;
 }
 
+// 곡선(cubic-bezier)의 t 시점 값
+const easeAt = (easing: string, t: number): number => {
+  const e = new KeyframeEffect(null, null, { duration: 1000, easing, fill: "both" });
+  new Animation(e).currentTime = t * 1000;
+  return e.getComputedTiming().progress ?? t;
+};
+const SCALE_MIN = 0.35;
+
 export const morphMethods = {
   // 창이 작은 동안 안의 내용이 따라 줄지 않게 크기를 잠시 고정한다
   pinSize(this: GlassShelfPlugin, el: HTMLElement) {
@@ -116,6 +124,51 @@ export const morphMethods = {
       full,
       opt
     );
+  },
+
+  // 휴대폰용 growBox·shrinkBox: 창 크기가 바뀌는 모습은 같지만 left·width 대신 확대(transform)로 창을 키우고,
+  // 안의 목록에는 순간마다 정확히 반대 배율을 걸어 글자가 제 크기로 제자리에 있게 한다 (사용자 요청: 창 크기가 바뀌는 게 드롭다운의 핵심).
+  // 크기를 바꾸면 메인 스레드가 매 프레임 배치·그리기를 다시 해 120Hz 화면을 못 따라갔다 (사용자 지적: 렉. 휴대폰 녹화 측정,
+  // 펼치는 동안 프레임 간격 평균 약 12ms). 유리판만 따로 떼어 크기를 바꾸거나 clip-path 로 가려도 같았다. 확대는 합성기 혼자 그린다.
+  // 작은 창일 때 모서리도 배율만큼 작아진다. 곡률을 반대로 키워 맞추면 창을 매번 다시 그려 평균 20ms 로 더 느려져 두었다
+  scaleBox(this: GlassShelfPlugin, el: HTMLElement, inner: HTMLElement | null, dot: Box, full: Box, open: boolean): Animation {
+    const over = 1.02;
+    // 진행도 p (0: 작은 원, 1: 창) 를 시간순으로 뽑는다. 두 배율은 서로 역수라 곡선(easing)으로는 맞출 수 없어 장면마다 값을 적는다
+    const p = open
+      ? (t: number) => (t < 0.42 ? over * easeAt(EASE.burst, t / 0.42) : over + (1 - over) * easeAt(EASE.ret, (t - 0.42) / 0.58))
+      : (t: number) => 1 - easeAt(EASE.exit, t);
+    const opt: KeyframeAnimationOptions = open
+      ? { duration: 300, delay: 90, easing: "linear", fill: "backwards" }
+      : { duration: 150, easing: "linear", fill: "forwards" };
+    const N = Math.round((opt.duration as number) / 7.5);
+    const win: Keyframe[] = [];
+    const list: Keyframe[] = [];
+    for (let i = 0; i <= N; i++) {
+      const k = p(i / N);
+      const x = (dot.left - full.left) * (1 - k);
+      const y = (dot.top - full.top) * (1 - k);
+      const sx = (dot.width + (full.width - dot.width) * k) / full.width;
+      const sy = (dot.height + (full.height - dot.height) * k) / full.height;
+      win.push({ transform: `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})` });
+      // 창이 아주 작을 때(목록은 아직 투명)는 반대 배율을 묶어 둔다: 배율이 크면 목록을 그만큼 크게 그려 두느라 무겁다
+      const cx = Math.max(sx, SCALE_MIN);
+      const cy = Math.max(sy, SCALE_MIN);
+      list.push({ transform: `scale(${(1 / cx).toFixed(4)}, ${(1 / cy).toFixed(4)}) translate(${(-x).toFixed(2)}px, ${(-y).toFixed(2)}px)` });
+    }
+    el.classList.add("lg-win");
+    el.setCssStyles({ transformOrigin: "0 0" });
+    if (inner) {
+      inner.setCssStyles({ transformOrigin: `${-inner.offsetLeft - el.clientLeft}px ${-inner.offsetTop - el.clientTop}px` });
+      inner.animate(list, opt);
+      inner.animate([{ opacity: open ? 0 : 1 }, { opacity: open ? 1 : 0 }], open ? { duration: 100, delay: 105, easing: "ease-out", fill: "backwards" } : { duration: 80, easing: "ease-in", fill: "forwards" });
+    }
+    el.animate(open ? [{ opacity: 0 }, { offset: 0.2, opacity: 1 }, { opacity: 1 }] : [{ opacity: 1 }, { offset: 0.7, opacity: 1 }, { opacity: 0 }], opt);
+    const anim = el.animate(win, opt);
+    if (open) anim.onfinish = anim.oncancel = () => {
+      el.classList.remove("lg-win");
+      if (inner) inner.style.removeProperty("transform-origin");
+    };
+    return anim;
   },
 
   // 창(full)이 작은 원(dot)으로 줄며 사라진다 (반동 없이, 도중엔 더 둥글게)
